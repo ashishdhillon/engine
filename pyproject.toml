@@ -1,0 +1,30 @@
+[project]
+name = "dure-mem"
+version = "0.0.0"
+readme = "README.md"
+requires-python = ">=3.12,<3.15"
+license = { text = "Apache-2.0" }
+authors = [{ name = "The dure-ai authors" }]
+classifiers = [
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+]
+dependencies = []
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff==0.17.4", "basedpyright==1.40.2"]
+
+# Not a package until src/dure_mem exists; uv installs only the dev tools.
+[tool.uv]
+package = false
+
+# Check against the lowest supported Python so newer-only syntax is caught.
+[tool.ruff]
+target-version = "py312"
+
+# basedpyright ignores [tool.pyright] once this section exists.
+[tool.basedpyright]
+pythonVersion = "3.12"
+# CI fails on errors only; the existing warnings are kept visible but do not fail the run.
+failOnWarnings = false

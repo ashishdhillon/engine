@@ -1,0 +1,10 @@
+dure-mem memory engine
+Copyright 2026 The dure-ai authors
+
+Portions are derived from cortex-mem (https://github.com/dure-ai/core),
+Copyright 2026 The cortex-mem authors, released under the Apache License,
+Version 2.0.
+
+Portions are derived from mem-mcp (https://github.com/Jh-jaehyuk/mem-mcp),
+originally released under the MIT License by Jaehyuk Han and relicensed
+under the Apache License, Version 2.0 in cortex-mem.
