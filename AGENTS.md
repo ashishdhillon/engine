@@ -2,7 +2,7 @@
 
 The dure memory engine: the `dure-mem` package and its MCP server.
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) first. This file adds what agents tend to get wrong.
+Read [CONTRIBUTING.md](CONTRIBUTING.md) and [CONVENTIONS.md](CONVENTIONS.md) first. This file adds what agents tend to get wrong.
 
 ## Commands
 

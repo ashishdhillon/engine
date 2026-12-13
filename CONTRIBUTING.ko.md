@@ -32,6 +32,8 @@ uv run basedpyright     # 타입 검사
 
 푸시하기 전에 돌려 보세요.
 
+코드 규약은 [CONVENTIONS.md](CONVENTIONS.md)를 따릅니다. 리뷰도 이 규약을 근거로 합니다.
+
 ## AI 사용
 
 AI 도구를 써도 됩니다. 에이전트가 이슈와 PR을 열고 설명을 쓰는 것도 괜찮습니다.

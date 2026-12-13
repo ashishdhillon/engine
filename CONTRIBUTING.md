@@ -32,6 +32,8 @@ uv run basedpyright     # type check
 
 Run these before you push.
 
+Follow the code conventions in [CONVENTIONS.md](CONVENTIONS.md). Reviews refer to them.
+
 ## Use of AI
 
 AI tools are welcome here, including agents that open issues and pull requests and write their descriptions.
