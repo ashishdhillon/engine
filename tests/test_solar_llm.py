@@ -1,0 +1,899 @@
+"""The Solar adapter's guards, with a scripted transport (no network, no waiting)."""
+
+import hmac
+import http.client
+import http.server
+import json
+import logging
+import math
+import socket
+import threading
+import urllib.error
+from collections.abc import Iterator, Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+import pytest
+
+from dure_mem.domain.models import ScopeRef
+from dure_mem.errors import LlmUnavailableError
+from dure_mem.infra.upstage.fake import FakeLlm
+from dure_mem.infra.upstage.llm_client import (
+    EXTRACT_SCHEMA,
+    JUDGE_SCHEMA,
+    PRICES,
+    HttpResponse,
+    LedgerRow,
+    SolarLlm,
+    Usage,
+    cost_usd,
+    price_at,
+    retry_wait_seconds,
+)
+from dure_mem.ports.llm import (
+    Condition,
+    ExistingKnowledgeBrief,
+    ExtractedClaimDraft,
+    LlmComparisonResult,
+    LlmPort,
+)
+
+SCOPE = ScopeRef("org-1", "team", "team-a")
+NOW = datetime(2026, 12, 12, 3, 0, tzinfo=UTC)
+CANDIDATE = ExtractedClaimDraft("Deploys freeze on Fridays", "Deploys freeze on Fridays", ())
+EXISTING = [ExistingKnowledgeBrief(7, "Deploys freeze on Thursdays", "Deploys freeze on Thursdays", ())]
+DEFAULT_USAGE: Mapping[str, Any] = {"prompt_tokens": 1000, "completion_tokens": 200}
+HMAC_KEY = b"test-hmac-key"
+
+
+def ok(
+    content: Any,
+    *,
+    model: str | None = "solar-mini-4-5-261203",
+    usage: object = DEFAULT_USAGE,
+    finish_reason: str = "stop",
+    raw_content: Any = None,
+) -> HttpResponse:
+    """A 200 answer. usage=None leaves the usage block out; raw_content replaces the JSON-encoded content."""
+    message_content = json.dumps(content) if raw_content is None else raw_content
+    out: dict[str, Any] = {"choices": [{"message": {"content": message_content}, "finish_reason": finish_reason}]}
+    if model is not None:
+        out["model"] = model
+    if usage is not None:
+        out["usage"] = usage
+    return HttpResponse(200, {}, json.dumps(out).encode())
+
+
+def judge(**over: Any) -> dict[str, Any]:
+    base = {
+        "verdict": "update",
+        "target_revision_id": 7,
+        "confidence": 0.9,
+        "conditions_preserved": True,
+        "rationale_code": "value_changed",
+    }
+    return {**base, **over}
+
+
+def comparison(
+    verdict: Any, target: int | None, confidence: float, inconsistency: Any, preserved: bool, rationale: Any
+) -> LlmComparisonResult:
+    return LlmComparisonResult(
+        verdict=verdict,
+        target_revision_id=target,
+        verbalized_confidence=confidence,
+        inconsistency=inconsistency,
+        conditions_preserved=preserved,
+        rationale_code=rationale,
+    )
+
+
+@dataclass(frozen=True)
+class Sent:
+    url: str
+    headers: dict[str, str]
+    body: dict[str, Any]
+    raw: bytes
+    timeout: float
+
+
+class Script:
+    """Transport that answers from a list and keeps what it was sent."""
+
+    def __init__(self, *responses: HttpResponse | Exception) -> None:
+        self.responses = list(responses)
+        self.sent: list[Sent] = []
+
+    def __call__(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        self.sent.append(Sent(url, dict(headers), json.loads(body), body, timeout))
+        r = self.responses.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+
+def client(
+    script: Any, *, budget: float | None = None, now: datetime = NOW, **kw: Any
+) -> tuple[SolarLlm, list[LedgerRow], list[float]]:
+    rows: list[LedgerRow] = []
+    sleeps: list[float] = []
+    llm = SolarLlm(
+        "test-key",
+        budget_usd=budget,
+        prompt_hmac=lambda b: hmac.new(HMAC_KEY, b, "sha256").digest(),
+        transport=script,
+        clock=lambda: now,
+        sleep=sleeps.append,
+        ledger=rows.append,
+        **kw,
+    )
+    return llm, rows, sleeps
+
+
+def assert_strict(schema: Mapping[str, Any]) -> None:
+    if schema.get("type") == "object":
+        assert schema["additionalProperties"] is False
+        assert set(schema["required"]) == set(schema["properties"])
+        for sub in schema["properties"].values():
+            assert_strict(sub)
+    elif schema.get("type") == "array":
+        assert_strict(schema["items"])
+
+
+# Request shape
+
+
+def test_solar_llm_satisfies_the_port():
+    _: LlmPort = client(Script())[0]
+
+
+def test_judge_request_uses_alias_strict_schema_and_no_logprobs_or_reasoning_effort():
+    script = Script(ok(judge()))
+    llm, _, _ = client(script, timeout=12.5)
+    llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    (sent,) = script.sent
+    assert sent.url == "https://api.upstage.ai/v1/chat/completions"
+    assert sent.headers["Authorization"] == "Bearer test-key"
+    assert sent.timeout == 12.5
+    assert sent.body["model"] == "solar-mini-4-5"
+    assert sent.body["temperature"] == 0
+    assert sent.body["max_tokens"] == 2048
+    assert "logprobs" not in sent.body
+    assert "reasoning_effort" not in sent.body
+    rf = sent.body["response_format"]
+    assert rf["type"] == "json_schema"
+    assert rf["json_schema"]["strict"] is True
+    assert rf["json_schema"]["name"] == "judge_v2"
+
+
+def test_judge_request_sends_the_judge_prompt_with_candidate_and_existing():
+    script = Script(ok(judge()))
+    llm, _, _ = client(script)
+    llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    system, user = script.sent[0].body["messages"]
+    assert system["role"] == "system"
+    assert system["content"].startswith("Compare the candidate claim")
+    assert json.loads(user["content"]) == {
+        "candidate": {"claim_text": "Deploys freeze on Fridays", "quote_text": "Deploys freeze on Fridays", "conditions": []},
+        "existing": [
+            {
+                "revision_id": 7,
+                "claim_text": "Deploys freeze on Thursdays",
+                "quote_text": "Deploys freeze on Thursdays",
+                "conditions": [],
+            }
+        ],
+    }
+
+
+def test_extract_request_sends_the_extract_prompt_and_the_text():
+    script = Script(ok({"claims": [], "unclaimed_sentences": []}))
+    llm, _, _ = client(script)
+    llm.extract_claims("We freeze deploys on Fridays.", previous_text=None, scope=SCOPE)
+    body = script.sent[0].body
+    system, user = body["messages"]
+    assert system["content"].startswith("Extract every decision")
+    assert user["content"] == "We freeze deploys on Fridays."
+    assert body["response_format"]["json_schema"]["name"] == "extract_v2"
+    assert body["temperature"] == 0
+
+
+def test_extract_request_carries_the_previous_text_when_given():
+    script = Script(ok({"claims": [], "unclaimed_sentences": []}))
+    llm, _, _ = client(script)
+    llm.extract_claims("Deploys freeze on Fridays.", previous_text="Deploys freeze on Thursdays.", scope=SCOPE)
+    user = script.sent[0].body["messages"][1]["content"]
+    assert json.loads(user) == {"previous_text": "Deploys freeze on Thursdays.", "text": "Deploys freeze on Fridays."}
+
+
+@pytest.mark.parametrize("schema", [EXTRACT_SCHEMA, JUDGE_SCHEMA], ids=["extract", "judge"])
+def test_schemas_follow_strict_mode_rules(schema: Mapping[str, Any]):
+    assert_strict(schema)
+
+
+def test_judge_schema_lists_every_verdict():
+    assert set(JUDGE_SCHEMA["properties"]["verdict"]["enum"]) == {"same", "update", "contradict", "new", "deleted"}
+
+
+def test_judge_schema_lists_every_rationale_code():
+    assert set(JUDGE_SCHEMA["properties"]["rationale_code"]["enum"]) == {
+        "exact_match",
+        "value_changed",
+        "negated",
+        "scope_differs",
+        "unrelated",
+        "source_removed",
+    }
+
+
+# Model id
+
+
+def test_meta_records_the_returned_model_id_with_the_prompt_id():
+    llm, _, _ = client(Script(ok(judge(), model="solar-mini-4-5-999999")))
+    _, meta = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert meta.model_version == "solar-mini-4-5-999999@judge-v2"
+
+
+def test_a_returned_model_id_other_than_the_pinned_one_is_logged_once(caplog: pytest.LogCaptureFixture):
+    llm, _, _ = client(Script(ok(judge(), model="solar-mini-4-5-999999"), ok(judge(), model="solar-mini-4-5-999999")))
+    with caplog.at_level(logging.WARNING):
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert [r.getMessage() for r in caplog.records].count(
+        "LLM answered with model solar-mini-4-5-999999, not the pinned solar-mini-4-5-261203"
+    ) == 1
+
+
+def test_meta_falls_back_to_the_configured_pinned_id_when_the_response_has_no_model():
+    llm, _, _ = client(Script(ok(judge(), model=None)))
+    _, meta = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert meta.model_version == "solar-mini-4-5-261203@judge-v2"
+
+
+# Budget
+
+
+def test_budget_blocks_before_sending():
+    script = Script()
+    llm, rows, _ = client(script, budget=0.000001)
+    with pytest.raises(LlmUnavailableError) as e:
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert e.value.reason == "budget_exceeded"
+    assert script.sent == []
+    assert rows == []
+
+
+def test_budget_counts_what_was_already_spent():
+    # The first call reports 10M input tokens: 10M * 0.01 / 1M = 0.1 USD. Every call's estimate is at least
+    # 1000 output tokens * 0.04 / 1M = 4e-5 USD, so a second call cannot fit in 0.10003.
+    script = Script(ok(judge(), usage={"prompt_tokens": 10_000_000, "completion_tokens": 0}), ok(judge()))
+    llm, _, _ = client(script, budget=0.10003, max_tokens=1000)
+    llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    with pytest.raises(LlmUnavailableError) as e:
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert e.value.reason == "budget_exceeded"
+    assert len(script.sent) == 1
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        HttpResponse(500, {}, b"oops"),
+        ok(None, raw_content="sure!"),
+        http.client.IncompleteRead(b"{"),
+        ConnectionResetError(),
+        ConnectionRefusedError(),
+    ],
+    ids=["http-500", "not-json", "truncated-body", "reset", "refused"],
+)
+def test_the_reservation_is_released_when_a_call_fails(response: HttpResponse | Exception):
+    llm, _, _ = client(Script(response))
+    with pytest.raises(LlmUnavailableError):
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert llm.reserved_usd == 0
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "-1", "abc"])
+def test_from_env_rejects_a_budget_that_is_not_a_finite_non_negative_number(
+    monkeypatch: pytest.MonkeyPatch, value: str
+):
+    monkeypatch.setenv("UPSTAGE_API_KEY", "test-key")
+    monkeypatch.setenv("DURE_LLM_BUDGET_USD", value)
+    with pytest.raises(ValueError, match="DURE_LLM_BUDGET_USD"):
+        SolarLlm.from_env(prompt_hmac=lambda b: b"")
+
+
+@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+def test_from_env_without_a_budget_has_no_cap_and_says_so(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, value: str | None
+):
+    monkeypatch.setenv("UPSTAGE_API_KEY", "test-key")
+    if value is None:
+        monkeypatch.delenv("DURE_LLM_BUDGET_USD", raising=False)
+    else:
+        monkeypatch.setenv("DURE_LLM_BUDGET_USD", value)
+    with caplog.at_level(logging.WARNING):
+        llm = SolarLlm.from_env(prompt_hmac=lambda b: b"")
+    assert llm.budget_usd is None
+    assert any("DURE_LLM_BUDGET_USD is not set" in r.getMessage() for r in caplog.records)
+
+
+def test_from_env_reads_the_budget(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("UPSTAGE_API_KEY", "test-key")
+    monkeypatch.setenv("DURE_LLM_BUDGET_USD", "2.5")
+    assert SolarLlm.from_env(prompt_hmac=lambda b: b"").budget_usd == 2.5
+
+
+def test_from_env_names_a_missing_key(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delenv("UPSTAGE_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="UPSTAGE_API_KEY"):
+        SolarLlm.from_env(prompt_hmac=lambda b: b"")
+
+
+def test_from_env_strips_a_trailing_newline_from_the_key(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("UPSTAGE_API_KEY", "test-key\n")
+    monkeypatch.delenv("DURE_LLM_BUDGET_USD", raising=False)
+    script = Script(ok(judge()))
+    llm = SolarLlm.from_env(prompt_hmac=lambda b: b"", transport=script)
+    llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert script.sent[0].headers["Authorization"] == "Bearer test-key"
+
+
+# Construction
+
+
+@pytest.mark.parametrize("key", ["", "test-key\n", "test-key\r\n", "test key", "test\tkey", "test-kéy"])
+def test_a_key_that_cannot_go_in_a_header_fails_at_construction_without_showing_it(key: str):
+    with pytest.raises(ValueError) as e:
+        SolarLlm(key, budget_usd=None, prompt_hmac=lambda b: b"")
+    assert "test" not in str(e.value)
+
+
+def test_a_naive_clock_fails_at_construction():
+    with pytest.raises(ValueError, match="timezone"):
+        SolarLlm("k", budget_usd=None, prompt_hmac=lambda b: b"", clock=lambda: datetime(2026, 12, 12))
+
+
+@pytest.mark.parametrize("budget", [math.nan, math.inf, -1.0])
+def test_a_budget_that_is_not_a_finite_non_negative_number_fails_at_construction(budget: float):
+    with pytest.raises(ValueError, match="budget"):
+        SolarLlm("k", budget_usd=budget, prompt_hmac=lambda b: b"")
+
+
+# 429 and retries
+
+
+def test_429_waits_for_the_latest_retry_header_then_succeeds():
+    # Upstage sends Unix timestamps in seconds.
+    epoch = int(NOW.timestamp())
+    limited = HttpResponse(
+        429,
+        {
+            "X-Upstage-RateLimit-Retry-After-Requests": str(epoch + 2),
+            "X-Upstage-RateLimit-Retry-After-Tokens": str(epoch + 5),
+            "X-Upstage-RateLimit-Reset-Requests": str(epoch + 60),  # reset is not a retry time
+        },
+        b"{}",
+    )
+    llm, _, sleeps = client(Script(limited, ok(judge())))
+    result, _ = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert sleeps == [5.0]
+    assert result.verdict == "update"
+
+
+def test_429_without_headers_backs_off_three_times_then_gives_up():
+    limited = HttpResponse(429, {}, b"{}")
+    script = Script(limited, limited, limited, limited)
+    llm, rows, sleeps = client(script)
+    with pytest.raises(LlmUnavailableError) as e:
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert e.value.reason == "llm_rate_limited"
+    assert sleeps == [1.0, 2.0, 4.0]
+    assert len(script.sent) == 4
+    assert rows == []
+
+
+@pytest.mark.parametrize(
+    "value",
+    [str(int(NOW.timestamp()) - 3), "30", "nan", "inf"],
+    ids=["past", "duration", "nan", "inf"],
+)
+def test_a_retry_header_that_gives_no_future_time_falls_back_to_the_backoff(value: str):
+    limited = HttpResponse(429, {"X-Upstage-RateLimit-Retry-After-Tokens": value}, b"{}")
+    llm, _, sleeps = client(Script(limited, limited, limited, limited))
+    with pytest.raises(LlmUnavailableError) as e:
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert e.value.reason == "llm_rate_limited"
+    assert sleeps == [1.0, 2.0, 4.0]
+
+
+def test_a_far_future_retry_header_is_clamped():
+    far = str(int(NOW.timestamp()) + 3 * 3600)
+    limited = HttpResponse(429, {"X-Upstage-RateLimit-Retry-After-Tokens": far}, b"{}")
+    llm, _, sleeps = client(Script(limited, limited, limited, limited))
+    with pytest.raises(LlmUnavailableError):
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert sleeps == [60.0, 60.0, 60.0]
+
+
+def test_429_then_success_writes_one_ledger_row():
+    """A 429 is not billed, so only the answered call is recorded."""
+    llm, rows, _ = client(Script(HttpResponse(429, {}, b"{}"), ok(judge())))
+    _, meta = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    (row,) = rows
+    assert row.estimated_usd == meta.estimated_usd
+    assert meta.estimated_usd == llm.spent_usd
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({"x-upstage-ratelimit-retry-after-requests": str(int(NOW.timestamp()) + 7)}, 7.0),
+        ({"X-Upstage-RateLimit-Retry-After-Tokens": str(int(NOW.timestamp()) - 3)}, 0.0),
+        ({"X-Upstage-RateLimit-Retry-After-Tokens": "soon"}, None),
+        ({"X-Upstage-RateLimit-Retry-After-Tokens": "nan"}, None),
+        ({"X-Other": str(int(NOW.timestamp()) + 9)}, None),
+    ],
+    ids=["future", "past", "not-a-number", "nan", "other-header"],
+)
+def test_retry_header_is_a_unix_timestamp(headers: dict[str, str], expected: float | None):
+    assert retry_wait_seconds(headers, NOW) == expected
+
+
+# Transport failures
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        HttpResponse(500, {}, b"oops"),
+        ConnectionResetError(),
+        TimeoutError(),
+        http.client.IncompleteRead(b"{"),
+        http.client.RemoteDisconnected("closed"),
+        http.client.LineTooLong("header line"),
+        ConnectionRefusedError(),
+        urllib.error.URLError(socket.gaierror(-2, "Name or service not known")),
+    ],
+    ids=["http-500", "reset", "timeout", "incomplete-read", "remote-disconnected", "line-too-long", "refused", "dns"],
+)
+def test_http_and_network_errors_are_llm_errors(failure: HttpResponse | Exception):
+    llm, _, _ = client(Script(failure))
+    with pytest.raises(LlmUnavailableError) as e:
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert e.value.reason == "llm_error"
+
+
+def test_a_non_200_body_is_logged_but_not_put_in_the_error(caplog: pytest.LogCaptureFixture):
+    llm, _, _ = client(Script(HttpResponse(401, {}, b'{"error": "invalid api key"}')))
+    with caplog.at_level(logging.WARNING), pytest.raises(LlmUnavailableError) as e:
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert "invalid api key" not in str(e.value)
+    assert any("invalid api key" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [TimeoutError(), ConnectionResetError(), http.client.IncompleteRead(b"{")],
+    ids=["timeout", "reset", "incomplete-read"],
+)
+def test_a_request_lost_after_sending_records_an_estimate(failure: Exception):
+    llm, rows, _ = client(Script(failure))
+    with pytest.raises(LlmUnavailableError):
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    (row,) = rows
+    assert row.usd_is_estimate is True
+    assert row.estimated_usd > 0
+    assert llm.spent_usd == row.estimated_usd
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [ConnectionRefusedError(), urllib.error.URLError(socket.gaierror(-2, "Name or service not known"))],
+    ids=["refused", "dns"],
+)
+def test_a_request_that_never_left_costs_nothing(failure: Exception):
+    llm, rows, _ = client(Script(failure))
+    with pytest.raises(LlmUnavailableError):
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert rows == []
+    assert llm.spent_usd == 0
+
+
+# Usage and the ledger
+
+
+def test_ledger_row_uses_usage_and_the_price_band_of_the_call():
+    usage = {"prompt_tokens": 1000, "completion_tokens": 200, "prompt_tokens_details": {"cached_tokens": 400}}
+    script = Script(ok(judge(), usage=usage))
+    llm, rows, _ = client(script)
+    _, meta = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE, record_id=42)
+    (row,) = rows
+    expected = (600 * 0.01 + 400 * 0.001 + 200 * 0.04) / 1e6
+    assert row.estimated_usd == pytest.approx(expected)
+    assert meta.estimated_usd == pytest.approx(expected)
+    assert (row.input_tokens, row.output_tokens, row.cached_tokens) == (1000, 200, 400)
+    assert row.price_table_id == "solar-mini-4-5/promo-2026-12"
+    assert (row.org_id, row.scope_type, row.owner_id) == ("org-1", "team", "team-a")
+    assert (row.record_id, row.purpose, row.model, row.usd_is_estimate) == (42, "judge", "solar-mini-4-5-261203", False)
+    assert row.prompt_hmac == hmac.new(HMAC_KEY, script.sent[0].raw, "sha256").digest()
+
+
+def test_an_extract_call_is_recorded_as_extract():
+    llm, rows, _ = client(Script(ok({"claims": [], "unclaimed_sentences": []})))
+    llm.extract_claims("text", previous_text=None, scope=SCOPE)
+    (row,) = rows
+    assert row.purpose == "extract"
+
+
+def test_missing_usage_is_estimated_and_marked():
+    llm, rows, _ = client(Script(ok(judge(), usage=None)))
+    llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    (row,) = rows
+    assert row.usd_is_estimate is True
+    assert row.input_tokens > 0
+    assert row.estimated_usd > 0
+
+
+@pytest.mark.parametrize(
+    "usage",
+    [
+        [1],
+        {"prompt_tokens": "many", "completion_tokens": 200},
+        {"prompt_tokens": -5_000_000, "completion_tokens": 200},
+        {"prompt_tokens": True, "completion_tokens": 200},
+        {"completion_tokens": 200},
+    ],
+    ids=["not-a-dict", "not-a-number", "negative", "bool", "no-prompt-tokens"],
+)
+def test_malformed_usage_is_estimated_and_marked(usage: object):
+    llm, rows, _ = client(Script(ok(judge(), usage=usage)))
+    llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    (row,) = rows
+    assert row.usd_is_estimate is True
+    assert row.estimated_usd > 0
+
+
+def test_usage_cannot_hold_a_negative_count():
+    with pytest.raises(ValueError):
+        Usage(-1, 0)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"not json",
+        json.dumps({"choices": []}).encode(),
+        json.dumps({"choices": [{"message": {"content": ["a"]}}]}).encode(),
+        json.dumps({"choices": [{"message": {"content": 5}}]}).encode(),
+    ],
+    ids=["not-json", "no-choices", "content-list", "content-number"],
+)
+def test_a_malformed_200_is_an_invalid_response_and_still_recorded(body: bytes):
+    llm, rows, _ = client(Script(HttpResponse(200, {}, body)))
+    with pytest.raises(LlmUnavailableError) as e:
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert e.value.reason == "invalid_response"
+    (row,) = rows
+    assert row.usd_is_estimate is True
+
+
+def test_an_answer_cut_off_at_max_tokens_says_so():
+    llm, rows, _ = client(Script(ok(None, raw_content='{"verdict": "upd', finish_reason="length")))
+    with pytest.raises(LlmUnavailableError) as e:
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert e.value.reason == "invalid_response"
+    assert "truncated at max_tokens=2048" in str(e.value)
+    assert len(rows) == 1
+
+
+def test_a_lone_surrogate_in_the_answer_is_an_invalid_response():
+    raw = '{"claims": [{"claim_text": "no deploy \\ud83d", "quote_text": "q", "conditions": []}], "unclaimed_sentences": []}'
+    llm, _, _ = client(Script(ok(None, raw_content=raw)))
+    with pytest.raises(LlmUnavailableError) as e:
+        llm.extract_claims("text", previous_text=None, scope=SCOPE)
+    assert e.value.reason == "invalid_response"
+
+
+def test_price_band_switches_at_the_end_of_the_promotion():
+    assert price_at(datetime(2026, 12, 15, 23, 59, tzinfo=UTC)).id == "solar-mini-4-5/promo-2026-12"
+    assert price_at(datetime(2026, 12, 16, 0, 0, tzinfo=UTC)).id == "solar-mini-4-5/list"
+
+
+def test_list_price_cost():
+    assert cost_usd(PRICES[1], Usage(1_000_000, 1_000_000)) == pytest.approx(0.50)
+
+
+# Judge answers
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"confidence": 1.2},
+        {"confidence": -0.1},
+        {"confidence": True},
+        {"verdict": "maybe"},
+        {"rationale_code": "because"},
+        {"conditions_preserved": "yes"},
+        {"target_revision_id": True},
+    ],
+)
+def test_judge_values_outside_the_contract_fail_instead_of_being_clamped(bad: dict[str, Any]):
+    llm, rows, _ = client(Script(ok(judge(**bad))))
+    with pytest.raises(LlmUnavailableError) as e:
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert e.value.reason == "invalid_response"
+    assert len(rows) == 1  # the call was paid for, so it is still in the ledger
+
+
+def test_model_output_quoted_in_an_error_is_cut():
+    llm, _, _ = client(Script(ok(judge(verdict="x" * 500))))
+    with pytest.raises(LlmUnavailableError) as e:
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert "x" * 100 not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    ("over", "kind"),
+    [
+        ({"verdict": "new", "target_revision_id": 7}, "new_with_target"),
+        ({"verdict": "update", "target_revision_id": None}, "missing_target"),
+        ({"target_revision_id": 0}, "unread_target"),  # a live answer used 0 for "none"
+        ({"verdict": "new", "target_revision_id": 0}, "unread_target"),  # unread wins over new_with_target
+        ({"verdict": "new", "target_revision_id": 99}, "unread_target"),
+    ],
+)
+def test_inconsistent_judgment_is_returned_as_given_and_flagged(over: dict[str, Any], kind: str):
+    """No raise (a raise would go to timed retry and be dropped), no rewrite."""
+    llm, _, _ = client(Script(ok(judge(**over))))
+    result, _ = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert (result.verdict, result.target_revision_id) == (judge(**over)["verdict"], over["target_revision_id"])
+    assert result.inconsistency == kind
+
+
+def test_a_new_verdict_that_names_a_read_target_is_flagged_not_failed():
+    """A live answer for the Thursday/Friday pair, replayed as a fixed response."""
+    seen = {
+        "verdict": "new",
+        "target_revision_id": 7,
+        "confidence": 0.95,
+        "conditions_preserved": True,
+        "rationale_code": "unrelated",
+    }
+    llm, _, _ = client(Script(ok(seen)))
+    result, _ = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert result == comparison("new", 7, 0.95, "new_with_target", True, "unrelated")
+
+
+def test_consistent_judgments_carry_no_flag():
+    llm, _, _ = client(
+        Script(ok(judge()), ok(judge(verdict="new", target_revision_id=None, rationale_code="unrelated")))
+    )
+    assert llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)[0].inconsistency is None
+    result, _ = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert result == comparison("new", None, 0.9, None, True, "unrelated")
+
+
+@pytest.mark.parametrize("confidence", [1.2, -0.1, math.nan])
+def test_a_comparison_result_cannot_hold_a_confidence_outside_0_to_1(confidence: float):
+    with pytest.raises(ValueError):
+        comparison("new", None, confidence, None, True, "unrelated")
+
+
+# Extract answers
+
+
+def test_extract_parses_claims_conditions_and_unclaimed_sentences():
+    content = {
+        "claims": [
+            {
+                "claim_text": "Deploys freeze on Fridays",
+                "quote_text": "We freeze deploys on Fridays",
+                "conditions": [{"key": "except", "value": "hotfixes", "quote_text": "except hotfixes"}],
+            }
+        ],
+        "unclaimed_sentences": ["Thanks all."],
+    }
+    llm, _, _ = client(Script(ok(content)))
+    claims, unclaimed, meta = llm.extract_claims(
+        "We freeze deploys on Fridays, except hotfixes. Thanks all.", previous_text=None, scope=SCOPE
+    )
+    assert claims == [
+        ExtractedClaimDraft(
+            "Deploys freeze on Fridays", "We freeze deploys on Fridays", (Condition("except", "hotfixes", "except hotfixes"),)
+        )
+    ]
+    assert unclaimed == ["Thanks all."]
+    assert meta.model_version == "solar-mini-4-5-261203@extract-v2"
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"claims": [{"claim_text": 1, "quote_text": "q", "conditions": []}], "unclaimed_sentences": []},
+        {"claims": [{"claim_text": "c", "quote_text": 2, "conditions": []}], "unclaimed_sentences": []},
+        {"claims": [{"claim_text": "c", "quote_text": "q", "conditions": [{"key": "k"}]}], "unclaimed_sentences": []},
+        {"claims": [], "unclaimed_sentences": [3]},
+        {"claims": {}, "unclaimed_sentences": []},
+        {"unclaimed_sentences": []},
+    ],
+    ids=["numeric-claim", "numeric-quote", "short-condition", "numeric-sentence", "claims-not-list", "no-claims"],
+)
+def test_extract_answers_of_the_wrong_shape_are_invalid_responses(content: dict[str, Any]):
+    llm, _, _ = client(Script(ok(content)))
+    with pytest.raises(LlmUnavailableError) as e:
+        llm.extract_claims("text", previous_text=None, scope=SCOPE)
+    assert e.value.reason == "invalid_response"
+
+
+def test_content_that_is_not_json_is_an_invalid_response():
+    llm, _, _ = client(Script(ok(None, raw_content="sure!")))
+    with pytest.raises(LlmUnavailableError) as e:
+        llm.extract_claims("x", previous_text=None, scope=SCOPE)
+    assert e.value.reason == "invalid_response"
+
+
+# Fake
+
+
+def test_fake_answers_what_it_was_given():
+    fake: LlmPort = FakeLlm(claims=[CANDIDATE], unclaimed=["hi"])
+    claims, unclaimed, _ = fake.extract_claims("text", previous_text=None, scope=SCOPE, record_id=1)
+    assert claims == [CANDIDATE]
+    assert unclaimed == ["hi"]
+    result, _ = fake.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert result.verdict == "new"
+
+
+def test_fake_fails_with_a_new_error_each_time():
+    failing = FakeLlm(fail_with="llm_rate_limited")
+    errors: list[LlmUnavailableError] = []
+    for _ in range(2):
+        with pytest.raises(LlmUnavailableError) as e:
+            failing.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+        errors.append(e.value)
+    assert errors[0] is not errors[1]
+    assert errors[1].reason == "llm_rate_limited"
+
+
+# Redirects, against local servers
+
+
+@dataclass
+class RedirectServers:
+    api_port: int
+    seen_elsewhere: list[str | None]
+
+
+@pytest.fixture(params=[301, 302, 303, 307, 308])
+def redirecting_api(request: pytest.FixtureRequest) -> Iterator[RedirectServers]:
+    code: int = request.param
+    seen: list[str | None] = []
+
+    class Elsewhere(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen.append(self.headers.get("Authorization"))
+            self.send_response(200)
+            self.end_headers()
+
+        do_POST = do_GET
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    other = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
+
+    class Api(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            self.send_response(code)
+            self.send_header("Location", f"http://127.0.0.1:{other.server_port}/v1/chat/completions")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            pass
+
+    api = http.server.HTTPServer(("127.0.0.1", 0), Api)
+    for server in (other, api):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield RedirectServers(api.server_port, seen)
+    for server in (other, api):
+        server.shutdown()
+        server.server_close()
+
+
+def test_redirect_is_not_followed_so_the_key_stays_on_base_url(redirecting_api: RedirectServers):
+    """The real urllib transport: a 3xx fails the call and the other host gets nothing."""
+    llm = SolarLlm(
+        "test-key",
+        budget_usd=None,
+        prompt_hmac=lambda b: b"",
+        base_url=f"http://127.0.0.1:{redirecting_api.api_port}/v1",
+        timeout=5.0,
+    )
+    with pytest.raises(LlmUnavailableError) as e:
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert e.value.reason == "llm_error"
+    assert redirecting_api.seen_elsewhere == []
+
+
+# Concurrency
+
+
+class Gate:
+    """Transport that holds every call until released and tracks calls in flight per org.
+
+    The org rides in the candidate text, the only part of the request the transport sees that the test controls.
+    """
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.arrived = threading.Semaphore(0)
+        self.lock = threading.Lock()
+        self.in_flight: dict[str, int] = {}
+        self.peak: dict[str, int] = {}
+
+    def __call__(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        org = json.loads(json.loads(body)["messages"][1]["content"])["candidate"]["claim_text"]
+        with self.lock:
+            self.in_flight[org] = self.in_flight.get(org, 0) + 1
+            self.peak[org] = max(self.peak.get(org, 0), self.in_flight[org])
+        self.arrived.release()
+        _ = self.release.wait(5)
+        with self.lock:
+            self.in_flight[org] -= 1
+        return ok(judge())
+
+
+def start_calls(llm: SolarLlm, orgs: list[str]) -> list[Future[object]]:
+    pool = ThreadPoolExecutor(max_workers=len(orgs))
+    futures: list[Future[object]] = [
+        pool.submit(llm.compare_claim, ExtractedClaimDraft(org, org, ()), EXISTING, scope=ScopeRef(org, "team", "t"))
+        for org in orgs
+    ]
+    pool.shutdown(wait=False)
+    return futures
+
+
+def test_calls_per_org_are_limited_and_other_orgs_are_not_held_up():
+    gate = Gate()
+    llm = SolarLlm("k", budget_usd=None, prompt_hmac=lambda b: b"", transport=gate, max_concurrent_per_org=2)
+    futures = start_calls(llm, ["org-a"] * 5 + ["org-b"] * 2)
+    for _ in range(4):  # two org-a and two org-b calls get in
+        assert gate.arrived.acquire(timeout=5)
+    assert not gate.arrived.acquire(timeout=0.2)  # the other three org-a calls wait for a slot
+    assert gate.in_flight == {"org-a": 2, "org-b": 2}
+    gate.release.set()
+    assert [f.exception(timeout=10) for f in futures] == [None] * 7
+    assert gate.peak == {"org-a": 2, "org-b": 2}
+
+
+def test_budget_counts_calls_still_in_flight():
+    """Two concurrent calls that fit the budget one at a time but not together: the second is refused unsent."""
+    reserved_during_call: list[float] = []
+    probe: SolarLlm
+
+    def measuring(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        reserved_during_call.append(probe.reserved_usd)
+        return ok(judge())
+
+    probe = SolarLlm("k", budget_usd=None, prompt_hmac=lambda b: b"", transport=measuring, clock=lambda: NOW)
+    _ = probe.compare_claim(ExtractedClaimDraft("org-1", "org-1", ()), EXISTING, scope=SCOPE)
+    (one_call,) = reserved_during_call
+
+    gate = Gate()
+    llm = SolarLlm("k", budget_usd=one_call * 1.5, prompt_hmac=lambda b: b"", transport=gate, clock=lambda: NOW)
+    futures = start_calls(llm, ["org-1", "org-2"])
+    assert gate.arrived.acquire(timeout=5)
+    assert not gate.arrived.acquire(timeout=0.2)  # the second call was refused without reaching the transport
+    gate.release.set()
+    outcomes = [f.exception(timeout=10) for f in futures]
+    refused = [e for e in outcomes if e is not None]
+    assert len(refused) == 1
+    assert isinstance(refused[0], LlmUnavailableError)
+    assert refused[0].reason == "budget_exceeded"
+    assert llm.spent_usd > 0
+    assert llm.reserved_usd == 0
