@@ -35,3 +35,26 @@ class DbSettings:
 
     def __repr__(self) -> str:
         return f"DbSettings(app_url={redact_url(self.app_url)!r})"
+
+
+# Operator commands connect with this; a process that serves requests never reads it.
+MIGRATOR_URL_ENV = "DURE_MIGRATOR_DB_URL"
+
+
+@dataclass(frozen=True)
+class OperatorSettings:
+    """migrator_url connects as the table owner, for the operator commands only."""
+
+    migrator_url: str
+
+    def __post_init__(self) -> None:
+        if not self.migrator_url:
+            raise ValueError(f"{MIGRATOR_URL_ENV} is not set")
+
+    @classmethod
+    def from_env(cls) -> OperatorSettings:
+        # Unset and empty both mean "not set", as for DbSettings.
+        return cls(migrator_url=os.environ.get(MIGRATOR_URL_ENV, ""))
+
+    def __repr__(self) -> str:
+        return f"OperatorSettings(migrator_url={redact_url(self.migrator_url)!r})"
