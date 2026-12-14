@@ -1,0 +1,17 @@
+# Local Postgres for development and tests. The superuser here plays the migration role (table owner);
+# the app connects as dure_app, which sql/001_init_v0_1.sql creates without a password.
+services:
+  postgres:
+    image: pgvector/pgvector:${DURE_PG_TAG:-0.8.7-pg16}
+    environment:
+      POSTGRES_USER: dure_migrator
+      POSTGRES_PASSWORD: dure_migrator
+      POSTGRES_DB: dure
+    ports:
+      # Loopback only: the superuser's password is its name.
+      - "127.0.0.1:${DURE_PG_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dure_migrator -d dure"]
+      interval: 2s
+      timeout: 3s
+      retries: 30

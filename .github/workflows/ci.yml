@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  # No branch filter, so a pull request stacked on another branch is checked too.
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run basedpyright
+
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        pg: ["0.8.7-pg16", "0.8.7-pg17"]
+    services:
+      postgres:
+        image: pgvector/pgvector:${{ matrix.pg }}
+        env:
+          POSTGRES_USER: dure_migrator
+          POSTGRES_PASSWORD: dure_migrator
+          POSTGRES_DB: dure
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U dure_migrator -d dure"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      # conftest fails instead of skipping the database tests when CI is set and this is missing.
+      DURE_TEST_DB_URL: postgresql://dure_migrator:dure_migrator@localhost:5432/dure
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - run: uv run pytest -n auto
