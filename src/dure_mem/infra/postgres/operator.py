@@ -12,11 +12,10 @@ import psycopg
 
 from dure_mem.domain.tokens import (
     DEFAULT_ADMIN_SCOPES,
+    IssuedToken,
     Role,
     TokenKind,
     grant_scopes,
-    hash_token,
-    new_token,
 )
 
 
@@ -108,13 +107,13 @@ def issue_token(
 
 
 def _insert_token(conn: Conn, org_id: str, principal_id: str, kind: TokenKind, scopes: frozenset[str]) -> str:
-    token = new_token()
+    token = IssuedToken.new()
     conn.execute(
         "INSERT INTO api_tokens (token_id, token_hash, org_id, principal_id, kind, scopes, created_by)"
         " VALUES (%s, %s, %s, %s, %s, %s, current_user)",
-        ("tok_" + secrets.token_hex(8), hash_token(token), org_id, principal_id, kind, sorted(scopes)),
+        ("tok_" + secrets.token_hex(8), token.digest, org_id, principal_id, kind, sorted(scopes)),
     )
-    return token
+    return token.plaintext
 
 
 def list_tokens(conn: Conn, org_id: str, principal_id: str | None = None) -> list[TokenRow]:

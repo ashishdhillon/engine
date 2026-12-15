@@ -21,6 +21,7 @@ import pytest
 from psycopg import conninfo, sql
 
 from dure_mem.infra.postgres.migrate import apply_migrations
+from tests.auth_world import World
 from tests.db import SQL_DIR, DbUnderTest
 
 APP_PASSWORD = "dure-app-test-password"
@@ -98,3 +99,8 @@ def empty_db(template_db: str) -> Iterator[DbUnderTest]:
     _create_db(admin_url, name)
     yield _test_db(admin_url, name)
     _drop_db(admin_url, name)
+
+
+@pytest.fixture
+def world() -> World:
+    return World()

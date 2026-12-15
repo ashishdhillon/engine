@@ -11,6 +11,8 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
+    "fastapi>=0.115",
+    "mcp>=2.3,<3",
     "psycopg[binary]>=3.2",
 ]
 
@@ -23,6 +25,7 @@ dev = [
     "ruff==0.17.4",
     "basedpyright==1.40.2",
     "pytest-xdist>=3.6",
+    "httpx2>=2.18.1",
 ]
 
 [build-system]

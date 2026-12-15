@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 from dataclasses import dataclass
 
@@ -58,3 +59,38 @@ class OperatorSettings:
 
     def __repr__(self) -> str:
         return f"OperatorSettings(migrator_url={redact_url(self.migrator_url)!r})"
+
+
+# The only host values for which the MCP SDK checks the Host header (DNS rebinding protection).
+LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
+def _is_loopback_spelling(host: str) -> bool:
+    """Whether host names the loopback interface in any spelling, such as LOCALHOST, [::1] or 127.0.0.2."""
+    host = host.strip()
+    if host.lower().rstrip(".") == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.removeprefix("[").removesuffix("]")).is_loopback
+    except ValueError:
+        return False
+
+
+@dataclass(frozen=True)
+class ServerSettings:
+    """host: the address the server is meant to be reached at. The MCP app uses it for its Host header check.
+    Only for exactly "127.0.0.1", "localhost" or "::1" does it accept only loopback Host headers (DNS
+    rebinding protection); for any other value it does no Host check. So an empty host, or another spelling of
+    loopback (LOCALHOST, [::1], 127.0.0.2), is refused: each would turn the check off without looking like it.
+    This package has no command that starts a server; whatever starts one binds to the same host."""
+
+    host: str = "127.0.0.1"
+
+    def __post_init__(self) -> None:
+        if not self.host.strip():
+            raise ValueError("ServerSettings.host is empty")
+        if self.host not in LOOPBACK_HOSTS and _is_loopback_spelling(self.host):
+            raise ValueError(
+                f"ServerSettings.host {self.host!r} is a loopback address but not one of {LOOPBACK_HOSTS}, "
+                "so the MCP app would not check the Host header"
+            )
