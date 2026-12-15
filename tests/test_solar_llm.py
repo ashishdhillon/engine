@@ -298,52 +298,6 @@ def test_the_reservation_is_released_when_a_call_fails(response: HttpResponse | 
     assert llm.reserved_usd == 0
 
 
-@pytest.mark.parametrize("value", ["nan", "inf", "-1", "abc"])
-def test_from_env_rejects_a_budget_that_is_not_a_finite_non_negative_number(
-    monkeypatch: pytest.MonkeyPatch, value: str
-):
-    monkeypatch.setenv("UPSTAGE_API_KEY", "test-key")
-    monkeypatch.setenv("DURE_LLM_BUDGET_USD", value)
-    with pytest.raises(ValueError, match="DURE_LLM_BUDGET_USD"):
-        SolarLlm.from_env(prompt_hmac=lambda b: b"")
-
-
-@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
-def test_from_env_without_a_budget_has_no_cap_and_says_so(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, value: str | None
-):
-    monkeypatch.setenv("UPSTAGE_API_KEY", "test-key")
-    if value is None:
-        monkeypatch.delenv("DURE_LLM_BUDGET_USD", raising=False)
-    else:
-        monkeypatch.setenv("DURE_LLM_BUDGET_USD", value)
-    with caplog.at_level(logging.WARNING):
-        llm = SolarLlm.from_env(prompt_hmac=lambda b: b"")
-    assert llm.budget_usd is None
-    assert any("DURE_LLM_BUDGET_USD is not set" in r.getMessage() for r in caplog.records)
-
-
-def test_from_env_reads_the_budget(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("UPSTAGE_API_KEY", "test-key")
-    monkeypatch.setenv("DURE_LLM_BUDGET_USD", "2.5")
-    assert SolarLlm.from_env(prompt_hmac=lambda b: b"").budget_usd == 2.5
-
-
-def test_from_env_names_a_missing_key(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.delenv("UPSTAGE_API_KEY", raising=False)
-    with pytest.raises(RuntimeError, match="UPSTAGE_API_KEY"):
-        SolarLlm.from_env(prompt_hmac=lambda b: b"")
-
-
-def test_from_env_strips_a_trailing_newline_from_the_key(monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("UPSTAGE_API_KEY", "test-key\n")
-    monkeypatch.delenv("DURE_LLM_BUDGET_USD", raising=False)
-    script = Script(ok(judge()))
-    llm = SolarLlm.from_env(prompt_hmac=lambda b: b"", transport=script)
-    llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
-    assert script.sent[0].headers["Authorization"] == "Bearer test-key"
-
-
 # Construction
 
 
@@ -363,6 +317,18 @@ def test_a_naive_clock_fails_at_construction():
 def test_a_budget_that_is_not_a_finite_non_negative_number_fails_at_construction(budget: float):
     with pytest.raises(ValueError, match="budget"):
         SolarLlm("k", budget_usd=budget, prompt_hmac=lambda b: b"")
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_an_org_concurrency_limit_below_one_fails_at_construction(limit: int):
+    with pytest.raises(ValueError, match="max_concurrent_per_org"):
+        SolarLlm("k", budget_usd=None, prompt_hmac=lambda b: b"", max_concurrent_per_org=limit)
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_a_key_concurrency_limit_below_one_fails_at_construction(limit: int):
+    with pytest.raises(ValueError, match="max_concurrent_per_key"):
+        SolarLlm("k", budget_usd=None, prompt_hmac=lambda b: b"", max_concurrent_per_key=limit)
 
 
 # 429 and retries
@@ -609,6 +575,49 @@ def test_list_price_cost():
     assert cost_usd(PRICES[1], Usage(1_000_000, 1_000_000)) == pytest.approx(0.50)
 
 
+def with_failing_ledger(response: HttpResponse | Exception) -> SolarLlm:
+    def failing_ledger(row: LedgerRow) -> None:
+        # A database error can repeat the failing row, prompt_hmac included.
+        raise ConnectionError(f"DETAIL: Failing row contains ({row.prompt_hmac!r})")
+
+    return SolarLlm(
+        "test-key",
+        budget_usd=None,
+        prompt_hmac=lambda b: b"keyed-hash",
+        transport=Script(response),
+        clock=lambda: NOW,
+        ledger=failing_ledger,
+    )
+
+
+def test_a_failing_ledger_keeps_a_paid_answer_and_logs_the_row_without_the_hmac(caplog: pytest.LogCaptureFixture):
+    llm = with_failing_ledger(ok(judge()))
+    with caplog.at_level(logging.ERROR):
+        result, meta = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE, record_id=42)
+    assert result.verdict == "update"
+    assert meta.input_tokens == 1000
+    assert llm.spent_usd == meta.estimated_usd
+    (record,) = [r for r in caplog.records if r.levelno == logging.ERROR]
+    logged = logging.Formatter().format(record)  # what a handler writes, traceback included
+    assert logged.startswith("LLM ledger write failed: LedgerRow(org_id='org-1'")
+    assert "prompt_hmac=b''" in logged
+    assert logged.endswith("(ConnectionError)")
+    assert "keyed-hash" not in logged
+
+
+@pytest.mark.parametrize(
+    "response",
+    [TimeoutError(), HttpResponse(200, {}, b"not json")],
+    ids=["lost-after-sending", "malformed-200"],
+)
+def test_a_failing_ledger_does_not_replace_llm_unavailable_error(response: HttpResponse | Exception):
+    llm = with_failing_ledger(response)
+    with pytest.raises(LlmUnavailableError):
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert llm.spent_usd > 0
+    assert llm.reserved_usd == 0
+
+
 # Judge answers
 
 
@@ -837,16 +846,21 @@ class Gate:
         self.lock = threading.Lock()
         self.in_flight: dict[str, int] = {}
         self.peak: dict[str, int] = {}
+        self.total = 0
+        self.peak_total = 0
 
     def __call__(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
         org = json.loads(json.loads(body)["messages"][1]["content"])["candidate"]["claim_text"]
         with self.lock:
             self.in_flight[org] = self.in_flight.get(org, 0) + 1
             self.peak[org] = max(self.peak.get(org, 0), self.in_flight[org])
+            self.total += 1
+            self.peak_total = max(self.peak_total, self.total)
         self.arrived.release()
         _ = self.release.wait(5)
         with self.lock:
             self.in_flight[org] -= 1
+            self.total -= 1
         return ok(judge())
 
 
@@ -871,6 +885,63 @@ def test_calls_per_org_are_limited_and_other_orgs_are_not_held_up():
     gate.release.set()
     assert [f.exception(timeout=10) for f in futures] == [None] * 7
     assert gate.peak == {"org-a": 2, "org-b": 2}
+
+
+def test_calls_across_orgs_are_limited_per_api_key():
+    gate = Gate()
+    llm = SolarLlm(
+        "k", budget_usd=None, prompt_hmac=lambda b: b"", transport=gate, max_concurrent_per_org=2, max_concurrent_per_key=3
+    )
+    futures = start_calls(llm, ["org-a", "org-a", "org-b", "org-b"])
+    for _ in range(3):
+        assert gate.arrived.acquire(timeout=5)
+    assert not gate.arrived.acquire(timeout=0.2)  # the fourth call waits for a key slot
+    assert gate.total == 3
+    gate.release.set()
+    assert [f.exception(timeout=10) for f in futures] == [None] * 4
+    assert gate.peak_total == 3
+
+
+def test_a_call_waiting_for_its_org_slot_holds_no_key_slot():
+    """The org slot is taken before the key slot, so org-a's queued calls cannot hold the key slots that org-b needs."""
+    gate = Gate()
+    llm = SolarLlm(
+        "k", budget_usd=None, prompt_hmac=lambda b: b"", transport=gate, max_concurrent_per_org=1, max_concurrent_per_key=2
+    )
+    futures = start_calls(llm, ["org-a", "org-a", "org-a"])
+    assert gate.arrived.acquire(timeout=5)
+    assert not gate.arrived.acquire(timeout=0.2)  # the other org-a calls wait for org-a's slot
+    futures += start_calls(llm, ["org-b"])
+    assert gate.arrived.acquire(timeout=5)  # org-b gets the free key slot
+    assert gate.in_flight == {"org-a": 1, "org-b": 1}
+    gate.release.set()
+    assert [f.exception(timeout=10) for f in futures] == [None] * 4
+
+
+def test_a_call_waiting_for_a_key_slot_holds_no_reservation():
+    """With one key slot and a cap that fits one call at a time, the waiting call reserves nothing, so it is not
+    refused and runs once the first call is done."""
+    reserved_during_call: list[float] = []
+    probe: SolarLlm
+
+    def measuring(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        reserved_during_call.append(probe.reserved_usd)
+        return ok(judge())
+
+    probe = SolarLlm("k", budget_usd=None, prompt_hmac=lambda b: b"", transport=measuring, clock=lambda: NOW)
+    _ = probe.compare_claim(ExtractedClaimDraft("org-1", "org-1", ()), EXISTING, scope=SCOPE)
+    (one_call,) = reserved_during_call
+
+    gate = Gate()
+    llm = SolarLlm(
+        "k", budget_usd=one_call * 1.5, prompt_hmac=lambda b: b"", transport=gate, clock=lambda: NOW, max_concurrent_per_key=1
+    )
+    futures = start_calls(llm, ["org-1", "org-2"])
+    assert gate.arrived.acquire(timeout=5)
+    assert not gate.arrived.acquire(timeout=0.2)
+    assert llm.reserved_usd == pytest.approx(one_call)
+    gate.release.set()
+    assert [f.exception(timeout=10) for f in futures] == [None, None]
 
 
 def test_budget_counts_calls_still_in_flight():
@@ -967,3 +1038,20 @@ def test_a_reservation_settles_once():
 def test_a_reservation_cannot_be_created_already_settled():
     with pytest.raises(TypeError):
         Reservation(1.0, settled=True)  # pyright: ignore[reportCallIssue]
+
+
+def test_a_failing_prompt_hmac_fails_before_anything_is_sent():
+    sent: list[bytes] = []
+
+    def transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        sent.append(body)
+        return ok(judge())
+
+    def failing_hmac(body: bytes) -> bytes:
+        raise RuntimeError("hmac key is missing")
+
+    llm = SolarLlm("k", budget_usd=1.0, prompt_hmac=failing_hmac, transport=transport, clock=lambda: NOW)
+    with pytest.raises(RuntimeError):
+        llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    assert sent == []
+    assert (llm.spent_usd, llm.reserved_usd) == (0, 0)

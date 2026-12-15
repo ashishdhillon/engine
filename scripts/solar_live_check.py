@@ -18,6 +18,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from typing import Any
 
+from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage import llm_client
@@ -61,8 +62,13 @@ def main(out_path: str) -> int:
         return resp
 
     run_key = os.urandom(32)  # throwaway key: this run's ledger rows go nowhere
-    llm = SolarLlm.from_env(
-        transport=recording, ledger=rows.append, prompt_hmac=lambda b: hmac.new(run_key, b, "sha256").digest()
+    settings = LlmSettings.from_env()
+    llm = SolarLlm(
+        settings.api_key,
+        budget_usd=settings.budget_usd,
+        transport=recording,
+        ledger=rows.append,
+        prompt_hmac=lambda b: hmac.new(run_key, b, "sha256").digest(),
     )
     if llm.budget_usd is None:
         print("set DURE_LLM_BUDGET_USD for a live run", file=sys.stderr)
