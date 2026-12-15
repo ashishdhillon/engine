@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from email.message import Message
 from typing import Any, Literal, Protocol, Self, cast, get_args, override
@@ -231,6 +231,14 @@ def cost_usd(band: PriceBand, usage: Usage) -> float:
     ) / 1_000_000
 
 
+@dataclass
+class Reservation:
+    """One call's hold on the budget. BudgetGuard.settle() swaps it for the actual cost; otherwise exit releases it."""
+
+    estimate_usd: float
+    settled: bool = field(default=False, init=False)
+
+
 class BudgetGuard:
     """Keeps spent plus in-flight reservations within the cap. One instance per process; nothing is persisted."""
 
@@ -255,8 +263,11 @@ class BudgetGuard:
         return self._reserved
 
     @contextmanager
-    def reserve(self, estimate_usd: float) -> Iterator[None]:
-        """Calls in flight hold their estimate, so concurrent calls cannot each pass the check and overshoot together."""
+    def reserve(self, estimate_usd: float) -> Iterator[Reservation]:
+        """Calls in flight hold their estimate, so concurrent calls cannot each pass the check and overshoot together.
+
+        On exit the estimate is released, unless settle() already swapped it for the actual cost.
+        """
         with self._lock:
             committed = self._spent + self._reserved
             if self._cap_usd is not None and committed + estimate_usd > self._cap_usd:
@@ -265,15 +276,22 @@ class BudgetGuard:
                     f"committed {committed:.6f} + estimate {estimate_usd:.6f} > cap {self._cap_usd:.6f} USD",
                 )
             self._reserved += estimate_usd
+        held = Reservation(estimate_usd)
         try:
-            yield
+            yield held
         finally:
             with self._lock:
-                self._reserved -= estimate_usd
+                if not held.settled:
+                    self._reserved -= estimate_usd
 
-    def spend(self, usd: float) -> None:
+    def settle(self, held: Reservation, actual_usd: float) -> None:
+        """Swap the reservation for the actual cost under one lock, so the call never counts twice."""
         with self._lock:
-            self._spent += usd
+            if held.settled:
+                raise RuntimeError("reservation already settled")
+            held.settled = True
+            self._reserved -= held.estimate_usd
+            self._spent += actual_usd
 
 
 @dataclass(frozen=True)
@@ -523,9 +541,10 @@ class SolarLlm:
         band = price_at(self._clock())
         worst = Usage.estimated(payload, self._max_tokens)
 
-        def record(usage: Usage, model_id: str) -> LlmCallMeta:
+        def record(held: Reservation, usage: Usage, model_id: str) -> LlmCallMeta:
             usd = cost_usd(band, usage)
-            self._budget.spend(usd)
+            # Settle before the sink runs: while the ledger row is written, the call counts once, not twice.
+            self._budget.settle(held, usd)
             self._ledger(
                 LedgerRow(
                     org_id=scope.org_id,
@@ -549,12 +568,12 @@ class SolarLlm:
 
         # The org slot comes first: a call queued behind its own org's 429s holds no reservation that could push
         # another org over the cap.
-        with self._org_slot(scope.org_id), self._budget.reserve(cost_usd(band, worst)):
+        with self._org_slot(scope.org_id), self._budget.reserve(cost_usd(band, worst)) as held:
             try:
                 resp = self._send(payload_bytes)
             except _SentAndLost as e:
                 # The provider may have finished and billed it, so count the reserved estimate.
-                _ = record(worst, PINNED_MODEL_ID)
+                _ = record(held, worst, PINNED_MODEL_ID)
                 raise LlmUnavailableError("llm_error", str(e)) from None
             if resp.status != 200:
                 # Not billed. The body tells a bad key from a schema rejection, so it goes to the log only.
@@ -563,11 +582,11 @@ class SolarLlm:
             try:
                 out, content, finish_reason = self._envelope(resp.body)
             except LlmUnavailableError:
-                _ = record(worst, PINNED_MODEL_ID)  # a 200 was still paid for
+                _ = record(held, worst, PINNED_MODEL_ID)  # a 200 was still paid for
                 raise
             model_id = self._returned_model_id(out)
             usage = Usage.reported(out.get("usage")) or Usage.estimated(payload, content)
-            meta = record(usage, model_id)
+            meta = record(held, usage, model_id)
 
         if finish_reason == "length":
             raise LlmUnavailableError("invalid_response", f"output truncated at max_tokens={self._max_tokens}")

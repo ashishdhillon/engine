@@ -24,8 +24,10 @@ from dure_mem.infra.upstage.llm_client import (
     EXTRACT_SCHEMA,
     JUDGE_SCHEMA,
     PRICES,
+    BudgetGuard,
     HttpResponse,
     LedgerRow,
+    Reservation,
     SolarLlm,
     Usage,
     cost_usd,
@@ -897,3 +899,71 @@ def test_budget_counts_calls_still_in_flight():
     assert refused[0].reason == "budget_exceeded"
     assert llm.spent_usd > 0
     assert llm.reserved_usd == 0
+
+
+def test_a_call_counts_once_while_its_ledger_row_is_written():
+    """While the sink writes the first call's row, that call counts at its actual cost and holds no reservation,
+    so a second call that fits next to the actual cost is not refused."""
+    reserved_during_call: list[float] = []
+    probe_rows: list[LedgerRow] = []
+    probe: SolarLlm
+
+    def measuring(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        reserved_during_call.append(probe.reserved_usd)
+        return ok(judge())
+
+    probe = SolarLlm(
+        "k", budget_usd=None, prompt_hmac=lambda b: b"", transport=measuring, clock=lambda: NOW, ledger=probe_rows.append
+    )
+    _ = probe.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    (estimate,) = reserved_during_call
+    actual = probe_rows[0].estimated_usd
+    assert 0 < actual < estimate
+    # Fits the first call's actual cost plus a second estimate, not two estimates plus the actual cost.
+    cap = actual + estimate * 1.01
+
+    in_sink = threading.Event()
+    leave_sink = threading.Event()
+    rows: list[LedgerRow] = []
+
+    def blocking_sink(row: LedgerRow) -> None:
+        rows.append(row)
+        if len(rows) == 1:
+            in_sink.set()
+            assert leave_sink.wait(5)
+
+    llm = SolarLlm(
+        "k",
+        budget_usd=cap,
+        prompt_hmac=lambda b: b"",
+        transport=lambda url, headers, body, timeout: ok(judge()),
+        clock=lambda: NOW,
+        ledger=blocking_sink,
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(llm.compare_claim, CANDIDATE, EXISTING, scope=SCOPE)
+        assert in_sink.wait(5)
+        try:
+            assert llm.reserved_usd == 0
+            assert llm.spent_usd == pytest.approx(actual)
+            _ = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+        finally:
+            leave_sink.set()
+        _ = first.result(timeout=5)
+    assert len(rows) == 2
+    assert llm.spent_usd == pytest.approx(2 * actual)
+    assert llm.reserved_usd == 0
+
+
+def test_a_reservation_settles_once():
+    guard = BudgetGuard(None)
+    with guard.reserve(1.0) as held:
+        guard.settle(held, 0.5)
+        with pytest.raises(RuntimeError):
+            guard.settle(held, 0.5)
+    assert (guard.spent_usd, guard.reserved_usd) == (0.5, 0)
+
+
+def test_a_reservation_cannot_be_created_already_settled():
+    with pytest.raises(TypeError):
+        Reservation(1.0, settled=True)  # pyright: ignore[reportCallIssue]
