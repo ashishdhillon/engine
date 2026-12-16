@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ipaddress
-import logging
 import math
 import os
 import re
@@ -13,8 +12,6 @@ from types import MappingProxyType
 
 import psycopg
 from psycopg import conninfo
-
-log = logging.getLogger(__name__)
 
 # libpq reads a connection string as a URI only after one of these prefixes, matched case-sensitively.
 _URI_PREFIXES = ("postgresql://", "postgres://")
@@ -206,7 +203,4 @@ class LlmSettings:
             budget = None if raw is None else float(raw)
         except ValueError:
             raise ValueError(f"{LLM_BUDGET_ENV} must be a finite number >= 0, got {raw!r}") from None
-        settings = cls(api_key=key, budget_usd=budget)
-        if budget is None:
-            log.warning("%s is not set: LLM calls have no cost cap (development only)", LLM_BUDGET_ENV)
-        return settings
+        return cls(api_key=key, budget_usd=budget)

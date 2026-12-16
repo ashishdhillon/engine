@@ -25,10 +25,10 @@ from dure_mem.infra.upstage import llm_client
 from dure_mem.infra.upstage.llm_client import (
     PINNED_MODEL_ID,
     HttpResponse,
-    LedgerRow,
     SolarLlm,
     urllib_transport,
 )
+from dure_mem.ports.ledger import LedgerRow
 from dure_mem.ports.llm import ExistingKnowledgeBrief, ExtractedClaimDraft
 
 TEXT = (

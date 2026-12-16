@@ -21,13 +21,20 @@ class Condition:
 
     key: str
     value: str
-    quote_text: str  # the gate checks that this fragment is in the source text
+    quote_text: str  # copied from the same text as its claim's quote_text
 
 
 @dataclass(frozen=True)
 class ExtractedClaimDraft:
+    """A candidate claim. Its quotes come from raw_text, or from previous_text for a claim the new text removed.
+
+    The draft does not say which text it quotes: the gate looks in raw_text first, then in previous_text, and a
+    candidate found only in previous_text is kept only if the judge answers deleted. The engine, not the LLM, finds
+    the quote's offsets.
+    """
+
     claim_text: str
-    quote_text: str  # the engine, not the LLM, finds the quote's offsets in the source
+    quote_text: str
     conditions: tuple[Condition, ...]
 
 
@@ -81,7 +88,8 @@ class LlmPort(Protocol):
     ) -> tuple[list[ExtractedClaimDraft], list[str], LlmCallMeta]:
         """(extracted claims, sentences no claim used, call meta).
 
-        previous_text is the record's earlier text when the record replaces one, and None otherwise.
+        previous_text is the record's earlier text when the record replaces one, and None otherwise. With it, the
+        claims include those that previous_text states and raw_text no longer does, quoted from previous_text.
         """
         ...
 

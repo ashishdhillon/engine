@@ -5,8 +5,6 @@ the key."""
 
 from __future__ import annotations
 
-import logging
-
 import pytest
 from psycopg import conninfo
 
@@ -231,17 +229,10 @@ def test_llm_from_env_rejects_a_budget_that_is_not_a_finite_non_negative_number(
 
 
 @pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
-def test_llm_from_env_without_a_budget_has_no_cap_and_says_so(
-    llm_env: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, value: str | None
-) -> None:
+def test_llm_from_env_without_a_budget_has_no_cap(llm_env: pytest.MonkeyPatch, value: str | None) -> None:
     if value is not None:
         llm_env.setenv("DURE_LLM_BUDGET_USD", value)
-    with caplog.at_level(logging.WARNING):
-        settings = LlmSettings.from_env()
-    assert settings.budget_usd is None
-    assert [r.getMessage() for r in caplog.records] == [
-        "DURE_LLM_BUDGET_USD is not set: LLM calls have no cost cap (development only)"
-    ]
+    assert LlmSettings.from_env().budget_usd is None
 
 
 def test_llm_from_env_reads_the_budget(llm_env: pytest.MonkeyPatch) -> None:
