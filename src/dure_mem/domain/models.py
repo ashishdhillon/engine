@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal, get_args
 
-from dure_mem.domain.tokens import Role, TokenKind
+from dure_mem.domain.tokens import ALL_SCOPES, Role, Scope, TokenKind
 
 ScopeType = Literal["personal", "team", "org"]
 
@@ -36,7 +36,7 @@ class CallerPrincipal:
     team_id: str
     role: Role
     token_kind: TokenKind
-    scopes: frozenset[str]  # api_tokens.scopes
+    scopes: frozenset[Scope]  # api_tokens.scopes
 
     def __post_init__(self) -> None:
         ids = {"org_id": self.org_id, "principal_id": self.principal_id, "team_id": self.team_id}
@@ -45,10 +45,10 @@ class CallerPrincipal:
             problems.append(f"role {self.role!r} is not one of {get_args(Role)}")
         if self.token_kind not in get_args(TokenKind):
             problems.append(f"token_kind {self.token_kind!r} is not one of {get_args(TokenKind)}")
-        # A frozen dataclass holding a set or a list would still be mutable through that field.
-        if not isinstance(self.scopes, frozenset) or not all(  # pyright: ignore[reportUnnecessaryIsInstance]
-            isinstance(scope, str) for scope in self.scopes  # pyright: ignore[reportUnnecessaryIsInstance]
-        ):
-            problems.append("scopes must be a frozenset of strings")
+        # A frozen dataclass holding a set or a list would still be mutable through that field. Every name must be
+        # a known scope, as the field's type says.
+        frozen = isinstance(self.scopes, frozenset)  # pyright: ignore[reportUnnecessaryIsInstance]
+        if not (frozen and self.scopes <= ALL_SCOPES):
+            problems.append("scopes must be a frozenset of known scopes")
         if problems:
             raise ValueError("invalid caller principal: " + "; ".join(problems))

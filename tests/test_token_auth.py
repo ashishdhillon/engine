@@ -20,8 +20,9 @@ from dure_mem.adapters.mcp.auth import MAX_TOKEN_LENGTH, AuthFailure, caller_of
 from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.server import create_app
 from dure_mem.domain.models import CallerPrincipal
+from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import IssuedToken
-from dure_mem.ports.tokens import PrincipalRecord, TokenRecord
+from dure_mem.ports.tokens import TokenRecord
 from tests.auth_world import NOW, MemoryAudit, MemoryTokenStore, World
 
 
@@ -80,8 +81,9 @@ GOOD_CALLER: dict[str, Any] = {
         ("team_id", None, "team_id is blank"),
         ("role", "owner", "role 'owner' is not one of"),
         ("token_kind", "robot", "token_kind 'robot' is not one of"),
-        ("scopes", {"memory:read"}, "scopes must be a frozenset of strings"),
-        ("scopes", frozenset({1}), "scopes must be a frozenset of strings"),
+        ("scopes", {"memory:read"}, "scopes must be a frozenset of known scopes"),
+        ("scopes", frozenset({1}), "scopes must be a frozenset of known scopes"),
+        ("scopes", frozenset({"memory:read", "memory:everything"}), "scopes must be a frozenset of known scopes"),
     ],
 )
 def test_a_caller_principal_refuses_invalid_fields(field: str, value: object, problem: str):

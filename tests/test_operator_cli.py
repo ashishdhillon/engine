@@ -22,12 +22,11 @@ from dure_mem.config import MIGRATOR_URL_ENV
 from dure_mem.domain.principals import (
     OperatorError,
     OrgSeed,
-    Principals,
-    Registration,
+    PrincipalRecord,
     UnknownOrgError,
 )
-from dure_mem.domain.tokens import IssuedToken
-from dure_mem.infra.postgres import operator
+from dure_mem.domain.tokens import IssuedToken, Role
+from dure_mem.infra.postgres import operator_registry
 from tests.db import DbUnderTest
 
 # The first admin token's scopes: every scope except memory:write:org.
@@ -100,13 +99,13 @@ def token_id_of(db: DbUnderTest, token: str) -> str:
 
 
 @contextmanager
-def autocommit(db: DbUnderTest) -> Iterator[operator.Conn]:
+def autocommit(db: DbUnderTest) -> Iterator[operator_registry.Conn]:
     with psycopg.connect(db.migrator_url, autocommit=True) as conn:
         yield conn
 
 
 @contextmanager
-def org_lock_held(db: DbUnderTest, org_id: str) -> Iterator[operator.Conn]:
+def org_lock_held(db: DbUnderTest, org_id: str) -> Iterator[operator_registry.Conn]:
     """Hold the operator's per-org lock from another session until the block ends, then commit what that
     session wrote."""
     with psycopg.connect(db.migrator_url) as conn:
@@ -116,11 +115,11 @@ def org_lock_held(db: DbUnderTest, org_id: str) -> Iterator[operator.Conn]:
 
 @pytest.fixture
 def short_lock_wait(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(operator, "LOCK_WAIT", timedelta(milliseconds=100))
+    monkeypatch.setattr(operator_registry, "LOCK_WAIT", timedelta(milliseconds=100))
 
 
 @contextmanager
-def bounded_autocommit(db: DbUnderTest) -> Iterator[operator.Conn]:
+def bounded_autocommit(db: DbUnderTest) -> Iterator[operator_registry.Conn]:
     """An autocommit connection whose statements are cancelled after five seconds, so a command that waits
     for the org lock without its own limit fails the test instead of hanging it."""
     with psycopg.connect(db.migrator_url, autocommit=True, options="-c statement_timeout=5s") as conn:
@@ -140,16 +139,16 @@ def wait_until_a_session_waits_for_an_advisory_lock(db: DbUnderTest) -> None:
     pytest.fail("no session waited for the org lock")
 
 
-BOB = Registration("bob", "core", "member")
+BOB = PrincipalRecord("bob", "core", "member")
 
 # Every operator command, called the way a library caller would, against an org seeded with SEED.
-COMMANDS: dict[str, Callable[[operator.OrgOperator], object]] = {
+COMMANDS: dict[str, Callable[[operator_registry.OrgOperator], object]] = {
     "seed-org": lambda op: op.seed(OrgSeed("ada", "core", (BOB,))),
     "token-issue": lambda op: op.issue_token("bob", "human", None),
     "token-list": lambda op: op.list_tokens(),
     "token-revoke": lambda op: op.revoke_token("tok_any"),
     "set-role": lambda op: op.set_role("bob", "reviewer"),
-    "principal-add": lambda op: op.add_principal(Registration("carol", "core", "member")),
+    "principal-add": lambda op: op.add_principal(PrincipalRecord("carol", "core", "member")),
 }
 
 
@@ -278,18 +277,18 @@ def test_seed_org_refuses_an_org_with_principals_but_no_init_release(
 
 
 def test_org_seed_makes_the_first_principal_an_admin() -> None:
-    assert OrgSeed("ada", "core", (BOB,)).principals == {
-        "ada": ("core", "admin"),
-        "bob": ("core", "member"),
-    }
+    assert OrgSeed("ada", "core", (BOB,)).principals == (
+        PrincipalRecord("ada", "core", "admin"),
+        PrincipalRecord("bob", "core", "member"),
+    )
 
 
 @pytest.mark.parametrize(
     "members",
-    [(Registration("ada", "ops", "member"),), (BOB, Registration("bob", "ops", "reviewer"))],
+    [(PrincipalRecord("ada", "ops", "member"),), (BOB, PrincipalRecord("bob", "ops", "reviewer"))],
     ids=["admin-as-member", "member-twice"],
 )
-def test_org_seed_rejects_a_principal_listed_twice(members: tuple[Registration, ...]) -> None:
+def test_org_seed_rejects_a_principal_listed_twice(members: tuple[PrincipalRecord, ...]) -> None:
     with pytest.raises(OperatorError, match="listed twice"):
         OrgSeed("ada", "core", members)
 
@@ -297,18 +296,18 @@ def test_org_seed_rejects_a_principal_listed_twice(members: tuple[Registration, 
 @pytest.mark.parametrize(
     ("current", "same"),
     [
-        ({"ada": ("core", "admin"), "bob": ("core", "member")}, True),
-        ({"bob": ("core", "member"), "ada": ("core", "admin")}, True),
-        ({"ada": ("core", "admin")}, False),
-        ({"ada": ("core", "admin"), "bob": ("core", "member"), "eve": ("core", "member")}, False),
-        ({"ada": ("core", "admin"), "bob": ("core", "reviewer")}, False),
-        ({"ada": ("ops", "admin"), "bob": ("core", "member")}, False),
-        ({}, False),
+        ({("ada", "core", "admin"), ("bob", "core", "member")}, True),
+        ({("ada", "core", "admin")}, False),
+        ({("ada", "core", "admin"), ("bob", "core", "member"), ("eve", "core", "member")}, False),
+        ({("ada", "core", "admin"), ("bob", "core", "reviewer")}, False),
+        ({("ada", "ops", "admin"), ("bob", "core", "member")}, False),
+        (set[tuple[str, str, Role]](), False),
     ],
-    ids=["same", "other-order", "member-missing", "extra-member", "role-differs", "team-differs", "empty"],
+    ids=["same", "member-missing", "extra-member", "role-differs", "team-differs", "empty"],
 )
-def test_org_seed_matches_only_the_same_principal_table(current: Principals, same: bool) -> None:
-    assert OrgSeed("ada", "core", (BOB,)).matches(current) is same
+def test_org_seed_matches_only_the_same_principals(current: set[tuple[str, str, Role]], same: bool) -> None:
+    principals = frozenset(PrincipalRecord(*row) for row in current)
+    assert OrgSeed("ada", "core", (BOB,)).matches(principals) is same
 
 
 @pytest.mark.parametrize(
@@ -337,13 +336,13 @@ def test_org_seed_matches_only_the_same_principal_table(current: Principals, sam
         "id-colon", "team-colon", "role",
     ],
 )
-def test_registration_refuses_unusable_values(principal_id: str, team_id: str, role: str, problem: str) -> None:
+def test_principal_record_refuses_unusable_values(principal_id: str, team_id: str, role: str, problem: str) -> None:
     with pytest.raises(ValueError, match=problem):
-        Registration(principal_id, team_id, role)  # pyright: ignore[reportArgumentType]  # a bad role is the point
+        PrincipalRecord(principal_id, team_id, role)  # pyright: ignore[reportArgumentType]  # a bad role is the point
 
 
-def test_registration_allows_a_reserved_word_inside_a_name() -> None:
-    assert Registration("seeder", "engine-team", "member").principal_id == "seeder"
+def test_principal_record_allows_a_reserved_word_inside_a_name() -> None:
+    assert PrincipalRecord("seeder", "engine-team", "member").principal_id == "seeder"
 
 
 @pytest.mark.parametrize(("admin_id", "admin_team"), [("seed", "core"), ("ada", "*"), (" ada", "core")])
@@ -355,7 +354,7 @@ def test_org_seed_refuses_an_unusable_first_admin(admin_id: str, admin_team: str
 def test_org_seed_principals_are_read_only() -> None:
     principals = OrgSeed("ada", "core").principals
     with pytest.raises(TypeError):
-        principals["eve"] = ("core", "admin")  # pyright: ignore[reportIndexIssue]  # the write is the point
+        principals[0] = PrincipalRecord("eve", "core", "admin")  # pyright: ignore[reportIndexIssue]  # the write is the point
 
 
 def test_seed_org_failing_midway_writes_nothing(db: DbUnderTest, capsys) -> None:
@@ -401,14 +400,64 @@ def test_write_org_only_when_asked_for_explicitly(db: DbUnderTest, capsys) -> No
     assert issued_scopes(db, explicit) == {"memory:write:org", "memory:read"}
 
 
-def test_issue_rejects_unknown_scopes(db: DbUnderTest, capsys) -> None:
-    run(capsys, *SEED)
-    before = snapshot(db)
-    code, _, err = run(
-        capsys, "token", "issue", "--org", "acme", "--principal", "ada", "--kind", "human", "--scope", "memory:all"
+def test_unknown_scopes_are_a_usage_error_before_any_connection(
+    capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No database URL at all: the scopes must be refused before the command looks for one.
+    monkeypatch.delenv(MIGRATOR_URL_ENV, raising=False)
+    argv = ["token", "issue", "--org", "acme", "--principal", "ada", "--kind", "human"]
+    with pytest.raises(SystemExit) as exited:
+        main([*argv, "--scope", "memory:raed", "--scope", "memory:read", "--scope", "memory:all"])
+    _, err = capsys.readouterr()
+    assert exited.value.code == 2
+    assert err.endswith("error: unknown scopes: 'memory:all', 'memory:raed'\n")
+
+
+def insert_token(db: DbUnderTest, token_id: str, scopes: list[str]) -> None:
+    execute(
+        db,
+        "INSERT INTO api_tokens (token_id, token_hash, org_id, principal_id, kind, scopes, created_by)"
+        " VALUES (%s, %s, 'acme', 'ada', 'human', %s, current_user)",
+        token_id,
+        IssuedToken.digest_of(token_id),
+        scopes,
     )
+
+
+def test_token_list_prints_scopes_sorted_whatever_the_stored_order(db: DbUnderTest, capsys) -> None:
+    run(capsys, *SEED)
+    insert_token(db, "tok_unsorted", ["memory:write:team", "memory:read", "memory:decide"])
+    code, out, _ = run(capsys, "token", "list", "--org", "acme")
+    assert code == 0
+    [line] = [line for line in out.splitlines() if line.startswith("tok_unsorted\t")]
+    assert line.split("\t")[3] == "memory:decide,memory:read,memory:write:team"
+
+
+def test_token_list_refuses_a_stored_unknown_scope_and_names_the_token(db: DbUnderTest, capsys) -> None:
+    run(capsys, *SEED)
+    insert_token(db, "tok_unknown", ["memory:read", "memory:everything"])
+    code, out, err = run(capsys, "token", "list", "--org", "acme")
     assert code == 1
-    assert "unknown scopes" in err
+    assert err == "dure: token tok_unknown has unknown scopes: 'memory:everything'\n"
+    assert out == ""
+
+
+def test_a_token_with_a_stored_unknown_scope_can_be_revoked_by_its_id(db: DbUnderTest, capsys) -> None:
+    run(capsys, *SEED)
+    insert_token(db, "tok_unknown", ["memory:everything"])
+    code, _, err = run(capsys, "token", "revoke", "--org", "acme", "--token-id", "tok_unknown")
+    assert code == 0, err
+    assert query(db, "SELECT revoked_at IS NOT NULL FROM api_tokens WHERE token_id = 'tok_unknown'") == [(True,)]
+
+
+def test_seed_org_rerun_refuses_a_stored_principal_that_breaks_the_id_rules(db: DbUnderTest, capsys) -> None:
+    run(capsys, *SEED)
+    execute(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'seed', 'core', 'member')")
+    before = snapshot(db)
+    code, out, err = run(capsys, *SEED)
+    assert code == 1
+    assert err == "dure: stored principal 'seed' is not usable: principal id 'seed' is reserved\n"
+    assert out == ""
     assert snapshot(db) == before
 
 
@@ -512,8 +561,8 @@ def test_token_list_filters_by_principal(db: DbUnderTest, capsys) -> None:
 def test_list_tokens_reads_scopes_as_a_frozenset(db: DbUnderTest, capsys) -> None:
     run(capsys, *SEED)
     with autocommit(db) as conn:
-        [row] = operator.OrgOperator(conn, "acme").list_tokens()
-    assert row.scopes == frozenset(DEFAULT_ADMIN_SCOPES)
+        [token] = operator_registry.OrgOperator(conn, "acme").list_tokens()
+    assert token.record.scopes == frozenset(DEFAULT_ADMIN_SCOPES)
 
 
 def test_token_revoke_does_not_reach_another_org(db: DbUnderTest, capsys) -> None:
@@ -603,7 +652,7 @@ def test_last_admin_guard_sees_a_demotion_committed_while_it_waited(db: DbUnderT
     with psycopg.connect(db.migrator_url, autocommit=True, options=REPEATABLE_READ[how]) as conn:
         if how == "connection-setting":
             conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
-        op = operator.OrgOperator(conn, "acme")
+        op = operator_registry.OrgOperator(conn, "acme")
         with ThreadPoolExecutor(max_workers=1) as pool:
             with org_lock_held(db, "acme") as other:
                 demotion = pool.submit(op.set_role, "ada", "member")
@@ -713,13 +762,13 @@ def test_principal_add_can_add_an_admin_who_lets_the_first_admin_step_down(db: D
 
 def test_principal_add_library_call_refuses_an_unseeded_org(db: DbUnderTest) -> None:
     with autocommit(db) as conn, pytest.raises(UnknownOrgError):
-        operator.OrgOperator(conn, "acme").add_principal(Registration("carol", "core", "member"))
+        operator_registry.OrgOperator(conn, "acme").add_principal(PrincipalRecord("carol", "core", "member"))
     assert snapshot(db) == NOTHING
 
 
 def test_operator_refuses_an_unusable_org_id(db: DbUnderTest) -> None:
     with autocommit(db) as conn, pytest.raises(ValueError, match="surrounding spaces"):
-        operator.OrgOperator(conn, "acme ")
+        operator_registry.OrgOperator(conn, "acme ")
 
 
 def test_principal_add_help_says_how_it_relates_to_seed_org_and_set_role(capsys) -> None:
@@ -886,9 +935,9 @@ def test_commands_give_up_when_the_org_lock_stays_held(db: DbUnderTest, capsys, 
     with (
         org_lock_held(db, "acme"),
         bounded_autocommit(db) as conn,
-        pytest.raises(operator.OrgBusyError, match="org acme is busy"),
+        pytest.raises(operator_registry.OrgBusyError, match="org acme is busy"),
     ):
-        COMMANDS[name](operator.OrgOperator(conn, "acme"))
+        COMMANDS[name](operator_registry.OrgOperator(conn, "acme"))
     assert snapshot(db) == before
 
 
@@ -896,8 +945,8 @@ def test_commands_give_up_when_the_org_lock_stays_held(db: DbUnderTest, capsys, 
 def test_a_held_lock_on_one_org_does_not_hold_up_another(db: DbUnderTest, capsys) -> None:
     run(capsys, *SEED)
     with org_lock_held(db, "other"), bounded_autocommit(db) as conn:
-        tokens = operator.OrgOperator(conn, "acme").list_tokens()
-    assert [token.principal_id for token in tokens] == ["ada"]
+        tokens = operator_registry.OrgOperator(conn, "acme").list_tokens()
+    assert [token.record.principal_id for token in tokens] == ["ada"]
 
 
 @pytest.mark.usefixtures("short_lock_wait")
@@ -937,7 +986,7 @@ def test_cli_exits_4_when_a_row_the_command_writes_stays_locked(
 def test_operator_refuses_a_connection_without_autocommit(db: DbUnderTest, capsys) -> None:
     run(capsys, *SEED)
     with psycopg.connect(db.migrator_url) as conn, pytest.raises(ValueError, match="autocommit"):
-        operator.OrgOperator(conn, "acme").list_tokens()
+        operator_registry.OrgOperator(conn, "acme").list_tokens()
 
 
 def test_operator_refuses_a_transaction_opened_after_it_was_built(db: DbUnderTest, capsys) -> None:
@@ -946,13 +995,13 @@ def test_operator_refuses_a_transaction_opened_after_it_was_built(db: DbUnderTes
     run(capsys, *SEED)
     before = snapshot(db)
     with autocommit(db) as conn:
-        op = operator.OrgOperator(conn, "acme")
+        op = operator_registry.OrgOperator(conn, "acme")
         with conn.transaction(), pytest.raises(ValueError, match="open transaction"):
             op.issue_token("bob", "human", None)
     assert snapshot(db) == before
 
 
-@pytest.mark.parametrize("module", [operator, cli], ids=["operator", "cli"])
+@pytest.mark.parametrize("module", [operator_registry, cli], ids=["operator_registry", "cli"])
 def test_no_assert_statements(module: ModuleType) -> None:
     # python -O removes assert, so a check written with it would vanish in production.
     source = Path(str(module.__file__)).read_text(encoding="utf-8")

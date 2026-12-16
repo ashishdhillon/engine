@@ -3,21 +3,32 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import get_args
 
 import pytest
 
+from dure_mem.domain import tokens
 from dure_mem.domain.tokens import (
     KIND_CAPS,
     ROLE_CAPS,
     Role,
+    Scope,
     ScopeError,
     TokenKind,
     grant_scopes,
+    parse_scopes,
     scopes_over_cap,
 )
 
-R, WP, WT, WO = "memory:read", "memory:write:personal", "memory:write:team", "memory:write:org"
-DEC, RET, DEL, POL, ADM = "memory:decide", "memory:retract", "memory:delete", "memory:policy", "memory:admin"
+R: Scope = "memory:read"
+WP: Scope = "memory:write:personal"
+WT: Scope = "memory:write:team"
+WO: Scope = "memory:write:org"
+DEC: Scope = "memory:decide"
+RET: Scope = "memory:retract"
+DEL: Scope = "memory:delete"
+POL: Scope = "memory:policy"
+ADM: Scope = "memory:admin"
 
 
 @pytest.mark.parametrize(
@@ -31,7 +42,7 @@ DEC, RET, DEL, POL, ADM = "memory:decide", "memory:retract", "memory:delete", "m
         ("agent", "admin", {R, WP, WT}),
     ],
 )
-def test_default_grant_is_the_cap_without_write_org(kind: TokenKind, role: Role, default: set[str]) -> None:
+def test_default_grant_is_the_cap_without_write_org(kind: TokenKind, role: Role, default: set[Scope]) -> None:
     assert grant_scopes(kind, role, None) == default
 
 
@@ -49,7 +60,7 @@ def test_default_grant_is_the_cap_without_write_org(kind: TokenKind, role: Role,
         ("agent", "admin", ADM),
     ],
 )
-def test_requests_above_the_cap_fail(kind: TokenKind, role: Role, scope: str) -> None:
+def test_requests_above_the_cap_fail(kind: TokenKind, role: Role, scope: Scope) -> None:
     with pytest.raises(ScopeError):
         grant_scopes(kind, role, frozenset({R, scope}))
 
@@ -75,16 +86,34 @@ def test_an_empty_request_fails(kind: TokenKind, role: Role) -> None:
     ],
     ids=["member-over", "reviewer-over", "agent-over", "admin-within"],
 )
-def test_scopes_over_cap(kind: TokenKind, role: Role, scopes: set[str], over: set[str]) -> None:
+def test_scopes_over_cap(kind: TokenKind, role: Role, scopes: set[Scope], over: set[Scope]) -> None:
     assert scopes_over_cap(kind, role, frozenset(scopes)) == over
 
 
 @pytest.mark.parametrize("table", [KIND_CAPS, ROLE_CAPS], ids=["kind", "role"])
-def test_cap_tables_are_read_only(table: Mapping[str, frozenset[str]]) -> None:
+def test_cap_tables_are_read_only(table: Mapping[str, frozenset[Scope]]) -> None:
     with pytest.raises(TypeError):
         table["member"] = frozenset({ADM})  # pyright: ignore[reportIndexIssue]  # the write is the point
 
 
-def test_unknown_scopes_are_quoted_so_a_blank_one_shows() -> None:
-    with pytest.raises(ScopeError, match="unknown scopes: ''"):
-        grant_scopes("human", "admin", frozenset({""}))
+def test_scope_type_lists_the_nine_scopes() -> None:
+    assert set(get_args(Scope)) == {R, WP, WT, WO, DEC, RET, DEL, POL, ADM}
+
+
+def test_the_scope_groups_cover_every_scope_once() -> None:
+    groups = [tokens._WRITE, tokens._DECIDE, tokens._ADMINISTER]  # pyright: ignore[reportPrivateUsage]
+    assert sorted(scope for group in groups for scope in group) == sorted([R, WP, WT, WO, DEC, RET, DEL, POL, ADM])
+
+
+def test_parse_scopes_accepts_known_scopes() -> None:
+    assert parse_scopes([R, WT, R]) == {R, WT}
+
+
+def test_parse_scopes_rejects_unknown_scopes_and_names_each() -> None:
+    with pytest.raises(ScopeError, match=r"^unknown scopes: 'memory:all', 'memory:raed'$"):
+        parse_scopes([R, "memory:raed", "memory:all"])
+
+
+def test_parse_scopes_shows_an_empty_name() -> None:
+    with pytest.raises(ScopeError, match=r"^unknown scopes: ''$"):
+        parse_scopes([R, ""])

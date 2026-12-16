@@ -8,7 +8,6 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from types import MappingProxyType
 from typing import Any, LiteralString
 
 import psycopg
@@ -23,18 +22,20 @@ from dure_mem.domain.principals import (
     NotRegisteredError,
     OperatorError,
     OrgSeed,
-    Principals,
-    Registration,
+    PrincipalRecord,
     UnknownOrgError,
 )
 from dure_mem.domain.tokens import (
     DEFAULT_ADMIN_SCOPES,
     IssuedToken,
     Role,
+    Scope,
+    ScopeError,
     TokenKind,
     grant_scopes,
-    scopes_over_cap,
+    parse_scopes,
 )
+from dure_mem.ports.tokens import TokenRecord
 
 
 class NotMigrationRoleError(Exception):
@@ -58,26 +59,19 @@ class OrgBusyError(Exception):
 
 
 @dataclass(frozen=True)
-class TokenRow:
-    """One api_tokens row as the operator commands read it, without the digest. `active` comes from the
-    database, which judges expiry by its own clock."""
+class TokenListing:
+    """A token as the operator commands list it: its record, and whether it is active. Active is judged by the
+    database's clock, so it is read with the row rather than computed from the record here."""
 
-    token_id: str
-    principal_id: str
-    kind: TokenKind
-    scopes: frozenset[str]
+    record: TokenRecord
     active: bool
-    expires_at: datetime | None
-    revoked_at: datetime | None
-    last_used_at: datetime | None
-    created_by: str
-    created_at: datetime
 
     @classmethod
     def from_row(
         cls,
         *,
         token_id: str,
+        org_id: str,
         principal_id: str,
         kind: TokenKind,
         scopes: list[str],
@@ -87,23 +81,25 @@ class TokenRow:
         last_used_at: datetime | None,
         created_by: str,
         created_at: datetime,
-    ) -> TokenRow:
-        # The driver reads text[] as a list; class_row would store it on the row as one.
-        return cls(
+    ) -> TokenListing:
+        try:
+            parsed = parse_scopes(scopes)
+        except ScopeError as e:
+            # Still refused as a whole, but the message names the row, so the operator can revoke it by id.
+            raise ScopeError(f"token {token_id} has {e}") from None
+        record = TokenRecord(
             token_id=token_id,
+            org_id=org_id,
             principal_id=principal_id,
             kind=kind,
-            scopes=frozenset(scopes),
-            active=active,
+            scopes=parsed,
             expires_at=expires_at,
             revoked_at=revoked_at,
             last_used_at=last_used_at,
             created_by=created_by,
             created_at=created_at,
         )
-
-    def scopes_over_cap(self, role: Role) -> frozenset[str]:
-        return scopes_over_cap(self.kind, role, self.scopes)
+        return cls(record, active)
 
 
 Conn = psycopg.Connection[Any]
@@ -111,7 +107,7 @@ Conn = psycopg.Connection[Any]
 # The one definition of an active token: not revoked and not expired, by the database's clock.
 _ACTIVE = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())"
 _TOKEN_COLUMNS = (
-    f"token_id, principal_id, kind, scopes, ({_ACTIVE}) AS active,"
+    f"token_id, org_id, principal_id, kind, scopes, ({_ACTIVE}) AS active,"
     " expires_at, revoked_at, last_used_at, created_by, created_at"
 )
 
@@ -125,11 +121,18 @@ class _OrgPrincipals:
     conn: Conn
     org_id: str
 
-    def table(self) -> Principals:
-        rows = self.conn.execute(
-            "SELECT principal_id, team_id, role FROM principals WHERE org_id = %s", (self.org_id,)
-        ).fetchall()
-        return MappingProxyType({principal_id: (team_id, role) for principal_id, team_id, role in rows})
+    def table(self) -> frozenset[PrincipalRecord]:
+        with self.conn.cursor(row_factory=kwargs_row(self._record)) as cur:
+            cur.execute("SELECT principal_id, team_id, role FROM principals WHERE org_id = %s", (self.org_id,))
+            return frozenset(cur.fetchall())
+
+    @staticmethod
+    def _record(*, principal_id: str, team_id: str, role: Role) -> PrincipalRecord:
+        try:
+            return PrincipalRecord(principal_id, team_id, role)
+        except ValueError as e:
+            # A row written outside these commands; refused with its id rather than as a bug.
+            raise OperatorError(f"stored principal {principal_id!r} is not usable: {e}") from None
 
     def is_last_admin(self, principal_id: str) -> bool:
         rows = self.conn.execute(
@@ -145,8 +148,8 @@ class _OrgPrincipals:
             raise NotRegisteredError(principal_id, self.org_id)
         return row[0]
 
-    def register(self, registrations: Sequence[Registration]) -> None:
-        """Insert every registration in one statement, or raise AlreadyRegisteredError naming the ids that are
+    def register(self, principals: Sequence[PrincipalRecord]) -> None:
+        """Insert every principal in one statement, or raise AlreadyRegisteredError naming the ids that are
         already in the org. The caller's transaction then rolls back the rows this statement did insert."""
         rows = self.conn.execute(
             "INSERT INTO principals (org_id, principal_id, team_id, role)"
@@ -154,13 +157,13 @@ class _OrgPrincipals:
             " ON CONFLICT (org_id, principal_id) DO NOTHING RETURNING principal_id",
             (
                 self.org_id,
-                [r.principal_id for r in registrations],
-                [r.team_id for r in registrations],
-                [r.role for r in registrations],
+                [p.principal_id for p in principals],
+                [p.team_id for p in principals],
+                [p.role for p in principals],
             ),
         ).fetchall()
         inserted = {principal_id for (principal_id,) in rows}
-        existing = sorted(r.principal_id for r in registrations if r.principal_id not in inserted)
+        existing = sorted(p.principal_id for p in principals if p.principal_id not in inserted)
         if existing:
             raise AlreadyRegisteredError(existing, self.org_id)
 
@@ -183,7 +186,7 @@ class _OrgTokens:
     conn: Conn
     org_id: str
 
-    def issue(self, principal_id: str, kind: TokenKind, scopes: frozenset[str]) -> str:
+    def issue(self, principal_id: str, kind: TokenKind, scopes: frozenset[Scope]) -> str:
         token = IssuedToken.new()
         self.conn.execute(
             "INSERT INTO api_tokens (token_id, token_hash, org_id, principal_id, kind, scopes, created_by)"
@@ -201,21 +204,21 @@ class _OrgTokens:
         if row is None:
             raise OperatorError(f"no active token {token_id} in org {self.org_id}")
 
-    def listing(self, principal_id: str | None) -> tuple[TokenRow, ...]:
+    def listing(self, principal_id: str | None) -> tuple[TokenListing, ...]:
         return self._select(
             "org_id = %(org)s AND (%(principal)s::text IS NULL OR principal_id = %(principal)s)",
             {"org": self.org_id, "principal": principal_id},
         )
 
-    def active_over_cap(self, principal_id: str, role: Role) -> tuple[TokenRow, ...]:
+    def active_over_cap(self, principal_id: str, role: Role) -> tuple[TokenRecord, ...]:
         tokens = self._select(
             f"org_id = %(org)s AND principal_id = %(principal)s AND {_ACTIVE}",
             {"org": self.org_id, "principal": principal_id},
         )
-        return tuple(token for token in tokens if token.scopes_over_cap(role))
+        return tuple(token.record for token in tokens if token.record.scopes_over_cap(role))
 
-    def _select(self, condition: LiteralString, params: Mapping[str, object]) -> tuple[TokenRow, ...]:
-        with self.conn.cursor(row_factory=kwargs_row(TokenRow.from_row)) as cur:
+    def _select(self, condition: LiteralString, params: Mapping[str, object]) -> tuple[TokenListing, ...]:
+        with self.conn.cursor(row_factory=kwargs_row(TokenListing.from_row)) as cur:
             cur.execute(
                 f"SELECT {_TOKEN_COLUMNS} FROM api_tokens WHERE {condition} ORDER BY created_at, token_id", params
             )
@@ -283,17 +286,18 @@ class OrgOperator:
                 return None
             if seeded or current:
                 raise OperatorError(f"org {self.org_id} already exists and is not exactly this seed")
-            self._principals.register(seed.registrations)
+            self._principals.register(seed.principals)
             self._setup.create_init_release()
             self._setup.create_org_policy()
             return self._tokens.issue(seed.admin_id, "human", DEFAULT_ADMIN_SCOPES)
 
-    def issue_token(self, principal_id: str, kind: TokenKind, scopes: frozenset[str] | None) -> str:
+    def issue_token(self, principal_id: str, kind: TokenKind, scopes: frozenset[Scope] | None) -> str:
         with self._locked():
             role = self._principals.role_of(principal_id)
             return self._tokens.issue(principal_id, kind, grant_scopes(kind, role, scopes))
 
-    def list_tokens(self, principal_id: str | None = None) -> tuple[TokenRow, ...]:
+    def list_tokens(self, principal_id: str | None = None) -> tuple[TokenListing, ...]:
+        """Raises ScopeError naming the token when a stored row holds a scope this version does not know."""
         with self._locked():
             self._setup.require_seeded()
             return self._tokens.listing(principal_id)
@@ -302,14 +306,14 @@ class OrgOperator:
         with self._locked():
             self._tokens.revoke(token_id)
 
-    def add_principal(self, registration: Registration) -> None:
+    def add_principal(self, principal: PrincipalRecord) -> None:
         """Register a principal in an org that seed has created. It issues no token. Raises OperatorError when the
         org is not seeded or the principal is already registered; a role change goes through set_role."""
         with self._locked():
             self._setup.require_seeded()
-            self._principals.register((registration,))
+            self._principals.register((principal,))
 
-    def set_role(self, principal_id: str, role: Role) -> tuple[TokenRow, ...]:
+    def set_role(self, principal_id: str, role: Role) -> tuple[TokenRecord, ...]:
         """Change a principal's role and return its active tokens that carry scopes above the new role's cap.
         They are not revoked here: they stay valid until the operator revokes them with revoke_token.
         Demoting the org's last admin raises OperatorError."""

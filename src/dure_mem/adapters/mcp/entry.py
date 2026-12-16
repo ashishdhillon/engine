@@ -30,6 +30,7 @@ from starlette.requests import Request
 
 from dure_mem.adapters.mcp.auth import caller_of
 from dure_mem.domain.models import CallerPrincipal
+from dure_mem.domain.tokens import Scope
 from dure_mem.errors import DureError, ErrorCode
 from dure_mem.ports.audit import AuditPort, EntryRejection
 
@@ -42,7 +43,7 @@ class EntryRule:
     target is resolved.
     """
 
-    any_of: frozenset[str]
+    any_of: frozenset[Scope]
     admin_only: bool = False
 
 

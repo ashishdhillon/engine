@@ -19,11 +19,18 @@ from dure_mem.domain.principals import (
     NameRule,
     OperatorError,
     OrgSeed,
-    Registration,
+    PrincipalRecord,
 )
-from dure_mem.domain.tokens import ROLES, TOKEN_KINDS, Role, ScopeError, TokenKind
+from dure_mem.domain.tokens import (
+    ROLES,
+    TOKEN_KINDS,
+    Role,
+    ScopeError,
+    TokenKind,
+    parse_scopes,
+)
 from dure_mem.errors import DbConnectError
-from dure_mem.infra.postgres import operator
+from dure_mem.infra.postgres import operator_registry
 from dure_mem.infra.postgres.connection import connect
 
 EXIT_REFUSED = 1
@@ -39,7 +46,7 @@ _EXIT_STATUS = f"""exit status:
   {EXIT_BUSY}  another session held a lock the command needs for too long; nothing was written, run it again
 """
 
-Handler = Callable[[argparse.Namespace, operator.OrgOperator], None]
+Handler = Callable[[argparse.Namespace, operator_registry.OrgOperator], None]
 
 
 def _checked(rule: NameRule) -> Callable[[str], str]:
@@ -75,18 +82,18 @@ _role: Callable[[str], Role] = _one_of(ROLES)
 _kind: Callable[[str], TokenKind] = _one_of(TOKEN_KINDS)
 
 
-def _member(text: str) -> Registration:
+def _member(text: str) -> PrincipalRecord:
     match text.split(MEMBER_SEPARATOR):
         case [principal_id, team_id, role]:
             try:
-                return Registration(principal_id, team_id, _role(role))
+                return PrincipalRecord(principal_id, team_id, _role(role))
             except ValueError as e:
                 raise argparse.ArgumentTypeError(str(e)) from None
         case _:
             raise argparse.ArgumentTypeError(f"expected ID:TEAM:ROLE, got {text!r}")
 
 
-def _seed_org(args: argparse.Namespace, op: operator.OrgOperator) -> None:
+def _seed_org(args: argparse.Namespace, op: operator_registry.OrgOperator) -> None:
     token = op.seed(OrgSeed(args.admin, args.team, tuple(args.member)))
     if token is None:
         print(f"org {op.org_id} is already seeded with these principals; nothing changed and no token was issued.")
@@ -96,9 +103,8 @@ def _seed_org(args: argparse.Namespace, op: operator.OrgOperator) -> None:
     print(token)
 
 
-def _issue_token(args: argparse.Namespace, op: operator.OrgOperator) -> None:
-    scopes = None if args.scope is None else frozenset(args.scope)
-    token = op.issue_token(args.principal, args.kind, scopes)
+def _issue_token(args: argparse.Namespace, op: operator_registry.OrgOperator) -> None:
+    token = op.issue_token(args.principal, args.kind, args.scope)
     print("token (shown once, store it now):")
     print(token)
 
@@ -107,32 +113,33 @@ def _when(moment: datetime | None) -> str:
     return "-" if moment is None else moment.isoformat()
 
 
-def _state(row: operator.TokenRow) -> str:
-    if row.active:
+def _state(token: operator_registry.TokenListing) -> str:
+    if token.active:
         return "active"
-    return "expired" if row.revoked_at is None else "revoked"
+    return "expired" if token.record.revoked_at is None else "revoked"
 
 
-def _list_tokens(args: argparse.Namespace, op: operator.OrgOperator) -> None:
-    for row in op.list_tokens(args.principal):
+def _list_tokens(args: argparse.Namespace, op: operator_registry.OrgOperator) -> None:
+    for token in op.list_tokens(args.principal):
+        row = token.record
         print(
-            f"{row.token_id}\t{row.principal_id}\t{row.kind}\t{','.join(sorted(row.scopes))}\t{_state(row)}"
+            f"{row.token_id}\t{row.principal_id}\t{row.kind}\t{','.join(sorted(row.scopes))}\t{_state(token)}"
             f"\texpires={_when(row.expires_at)}\tlast_used={_when(row.last_used_at)}\tcreated={_when(row.created_at)}"
         )
 
 
-def _revoke_token(args: argparse.Namespace, op: operator.OrgOperator) -> None:
+def _revoke_token(args: argparse.Namespace, op: operator_registry.OrgOperator) -> None:
     op.revoke_token(args.token_id)
     print(f"revoked {args.token_id}")
 
 
-def _add_principal(args: argparse.Namespace, op: operator.OrgOperator) -> None:
-    op.add_principal(Registration(args.principal, args.team, args.role))
+def _add_principal(args: argparse.Namespace, op: operator_registry.OrgOperator) -> None:
+    op.add_principal(PrincipalRecord(args.principal, args.team, args.role))
     print(f"added {args.principal} to org {op.org_id} on team {args.team} as {args.role}; no token was issued.")
     print(f"Use `dure token issue` to give {args.principal} a token.")
 
 
-def _set_role(args: argparse.Namespace, op: operator.OrgOperator) -> None:
+def _set_role(args: argparse.Namespace, op: operator_registry.OrgOperator) -> None:
     over_cap = op.set_role(args.principal, args.role)
     print(f"{args.principal} is now {args.role}")
     if not over_cap:
@@ -203,6 +210,7 @@ def _parser() -> argparse.ArgumentParser:
         epilog=_EXIT_STATUS,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.set_defaults(scope=None)  # only `token issue` takes --scope; _parse_args reads it for every command
     commands = parser.add_subparsers(dest="command", required=True)
     org = argparse.ArgumentParser(add_help=False)
     org.add_argument("--org", required=True, type=_name)
@@ -212,8 +220,22 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
+    """Parse and check every argument before any connection. --scope values are checked together rather than
+    one by one, so the usage error names every unknown scope at once."""
+    parser = _parser()
+    args = parser.parse_args(argv)
+    requested: list[str] | None = args.scope
+    if requested is None:
+        return args
+    try:
+        return argparse.Namespace(**{**vars(args), "scope": parse_scopes(requested)})
+    except ScopeError as e:
+        parser.error(str(e))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    args = _parse_args(argv)
     handler: Handler = args.handler
     try:
         settings = OperatorSettings.from_env()
@@ -222,17 +244,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_SETUP
     try:
         with connect(settings.migrator_url, autocommit=True) as conn:
-            handler(args, operator.OrgOperator(conn, args.org))
+            handler(args, operator_registry.OrgOperator(conn, args.org))
     except (OperatorError, ScopeError) as e:
         print(f"dure: {e}", file=sys.stderr)
         return EXIT_REFUSED
     except DbConnectError as e:
         print(f"dure: {e}", file=sys.stderr)
         return EXIT_SETUP
-    except operator.OrgBusyError as e:
+    except operator_registry.OrgBusyError as e:
         print(f"dure: {e}", file=sys.stderr)
         return EXIT_BUSY
-    except (operator.NotMigrationRoleError, psycopg.errors.InsufficientPrivilege):
+    except (operator_registry.NotMigrationRoleError, psycopg.errors.InsufficientPrivilege):
         print(f"dure: permission denied; {MIGRATOR_URL_ENV} must be the migration role", file=sys.stderr)
         return EXIT_SETUP
     except psycopg.Error as e:

@@ -4,9 +4,8 @@ the set of principals a seed creates, and the refusals of the registry commands.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from types import MappingProxyType
 
 from dure_mem.domain.tokens import ROLES, Role
 
@@ -54,9 +53,13 @@ TEAM_ID = NameRule("team id", frozenset({ORG_WIDE_OWNER}), separators=MEMBER_SEP
 
 
 @dataclass(frozen=True)
-class Registration:
-    """A principal to register in an org: its id, team and role. It cannot be built with an unusable id or an
-    unknown role, so neither the seed nor `principal add` can store one."""
+class PrincipalRecord:
+    """One principals row: the server's own record of a principal's team and role, and the one model of a
+    principal for registering and for reading. It carries no org_id, because every read and write of a
+    principal already names the org.
+
+    It cannot be built with an unusable id or an unknown role, so nothing can register one, and a stored row
+    that breaks these rules fails when it is read instead of passing as a valid principal."""
 
     principal_id: str
     team_id: str
@@ -88,34 +91,26 @@ class UnknownOrgError(OperatorError):
         super().__init__(f"org {org_id} does not exist")
 
 
-# A principal table: principal id -> (team id, role).
-Principals = Mapping[str, tuple[str, Role]]
-
-
 @dataclass(frozen=True)
 class OrgSeed:
     """The principals seed-org creates: one first admin and the other members. The first admin's role is
-    always admin, every id is usable (Registration), and no principal id appears twice."""
+    always admin, every id is usable (PrincipalRecord), and no principal id appears twice."""
 
     admin_id: str
     admin_team: str
-    members: tuple[Registration, ...] = ()
+    members: tuple[PrincipalRecord, ...] = ()
 
     def __post_init__(self) -> None:
-        counts = Counter(registration.principal_id for registration in self.registrations)
+        counts = Counter(principal.principal_id for principal in self.principals)
         repeated = sorted(principal_id for principal_id, count in counts.items() if count > 1)
         if repeated:
             raise OperatorError(f"principal ids listed twice: {', '.join(repeated)}")
 
     @property
-    def registrations(self) -> tuple[Registration, ...]:
-        return (Registration(self.admin_id, self.admin_team, "admin"), *self.members)
+    def principals(self) -> tuple[PrincipalRecord, ...]:
+        return (PrincipalRecord(self.admin_id, self.admin_team, "admin"), *self.members)
 
-    @property
-    def principals(self) -> Principals:
-        return MappingProxyType({r.principal_id: (r.team_id, r.role) for r in self.registrations})
-
-    def matches(self, current: Principals) -> bool:
-        """A rerun is the same seed when the org's principal table is exactly this one. Which admin was named
-        first is not stored, so it is not compared."""
-        return dict(current) == dict(self.principals)
+    def matches(self, current: frozenset[PrincipalRecord]) -> bool:
+        """A rerun is the same seed when the org's principals are exactly these. Which admin was named first is
+        not stored, so it is not compared."""
+        return current == frozenset(self.principals)

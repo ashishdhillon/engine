@@ -32,14 +32,14 @@ from dure_mem.adapters.mcp.entry import (
 from dure_mem.adapters.mcp.server import MCP_PATH, create_app
 from dure_mem.config import ServerSettings
 from dure_mem.domain.models import CallerPrincipal
-from dure_mem.domain.tokens import ALL_SCOPES
+from dure_mem.domain.tokens import ALL_SCOPES, Scope
 from dure_mem.errors import DureError, ErrorCode
 from dure_mem.ports.audit import EntryRejection
 from tests.auth_world import NOW, AuditRow, MemoryAudit, World
 from tests.db import SQL_DIR
 
 HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
-WRITE_SCOPES = frozenset({"memory:write:personal", "memory:write:team", "memory:write:org"})
+WRITE_SCOPES: frozenset[Scope] = frozenset({"memory:write:personal", "memory:write:team", "memory:write:org"})
 
 
 def rpc(method: str, params: dict[str, Any], id_: int = 1) -> dict[str, Any]:
@@ -262,7 +262,7 @@ def test_admin_tool_with_scope_but_without_role_is_permission_denied(
 
 
 # The scope and role each tool needs, written here on their own so that a change to the code's table fails.
-EXPECTED_RULES: dict[str, tuple[frozenset[str], bool]] = {
+EXPECTED_RULES: dict[str, tuple[frozenset[Scope], bool]] = {
     "memory_record": (WRITE_SCOPES, False),
     "propose": (WRITE_SCOPES, False),
     "memory_recall": (frozenset({"memory:read"}), False),
@@ -277,7 +277,7 @@ EXPECTED_RULES: dict[str, tuple[frozenset[str], bool]] = {
 
 
 @pytest.mark.parametrize(("tool", "expected"), EXPECTED_RULES.items())
-def test_each_tool_has_its_scope_and_role(tool: str, expected: tuple[frozenset[str], bool]) -> None:
+def test_each_tool_has_its_scope_and_role(tool: str, expected: tuple[frozenset[Scope], bool]) -> None:
     any_of, admin_only = expected
     assert TOOL_RULES[tool] == EntryRule(any_of, admin_only)
 

@@ -9,10 +9,11 @@ from datetime import UTC, datetime
 
 from dure_mem.adapters.mcp.auth import TokenVerifier
 from dure_mem.domain.models import CallerPrincipal
-from dure_mem.domain.tokens import IssuedToken, Role, TokenKind
+from dure_mem.domain.principals import PrincipalRecord
+from dure_mem.domain.tokens import IssuedToken, Role, Scope, TokenKind
 from dure_mem.errors import ErrorCode
 from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRejection
-from dure_mem.ports.tokens import PrincipalRecord, TokenRecord
+from dure_mem.ports.tokens import TokenRecord
 
 NOW = datetime(2026, 12, 13, 3, 0, tzinfo=UTC)
 
@@ -30,11 +31,11 @@ class MemoryTokenStore:
     def find_principal(self, org_id: str, principal_id: str) -> PrincipalRecord | None:
         return self._principals.get((org_id, principal_id))
 
-    def add_principal(self, principal: PrincipalRecord) -> None:
-        self._principals[(principal.org_id, principal.principal_id)] = principal
+    def add_principal(self, org_id: str, principal: PrincipalRecord) -> None:
+        self._principals[(org_id, principal.principal_id)] = principal
 
-    def add_token(self, token: TokenRecord) -> None:
-        self._tokens[token.token_hash] = token
+    def add_token(self, digest: bytes, token: TokenRecord) -> None:
+        self._tokens[digest] = token
 
     def revoke(self, token_id: str, at: datetime) -> None:
         for key, token in self._tokens.items():
@@ -83,7 +84,7 @@ class World:
     def __init__(self) -> None:
         self.now = NOW
         self.store = MemoryTokenStore()
-        self.store.add_principal(PrincipalRecord("org-1", "alice", "team-a", "reviewer"))
+        self.store.add_principal("org-1", PrincipalRecord("alice", "team-a", "reviewer"))
         self.verifier = TokenVerifier(self.store, clock=lambda: self.now)
         self._ids = itertools.count(1)
         self._token_ids: dict[str, str] = {}  # plaintext -> token id
@@ -94,13 +95,23 @@ class World:
         principal_id: str = "alice",
         kind: TokenKind = "agent",
         expires_at: datetime | None = None,
-        scopes: frozenset[str] = frozenset({"memory:read"}),
+        scopes: frozenset[Scope] = frozenset({"memory:read"}),
     ) -> str:
         token = IssuedToken.new()
         token_id = f"tok-{next(self._ids)}"
-        self.store.add_token(
-            TokenRecord(token_id, token.digest, "org-1", principal_id, kind, scopes, expires_at, None)
+        record = TokenRecord(
+            token_id=token_id,
+            org_id="org-1",
+            principal_id=principal_id,
+            kind=kind,
+            scopes=scopes,
+            expires_at=expires_at,
+            revoked_at=None,
+            last_used_at=None,
+            created_by="dure_migrator",
+            created_at=self.now,
         )
+        self.store.add_token(token.digest, record)
         self._token_ids[token.plaintext] = token_id
         return token.plaintext
 
