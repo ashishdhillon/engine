@@ -1,19 +1,31 @@
-"""NFC text, RFC 8785 canonical JSON and diff_hash. Expected values are written here, not taken from the code."""
+"""NFC text, the quote form, the content and quote digests, RFC 8785 canonical JSON and diff_hash.
+
+Expected values are written here, not taken from the code.
+"""
 
 from __future__ import annotations
 
 import struct
+import sys
+import unicodedata
+from collections.abc import Callable
 
 import pytest
 
+from dure_mem.domain.gates import quote_span
 from dure_mem.domain.text_norm import (
+    BlankQuoteError,
     JsonValue,
     SurrogateError,
+    content_hmac,
     diff_hash_matches,
     diff_hash_text,
     diff_hmac,
+    fold_whitespace,
     jcs,
     nfc,
+    quote_norm,
+    quote_norm_hmac,
 )
 
 # "한글" as separate jamo, the way some keyboards and file systems store it. Spelled by code point so that no
@@ -47,6 +59,191 @@ def test_the_surrogate_error_is_not_chained_to_the_library_error() -> None:
         _ = nfc(text)
     assert ours.value.__context__ is None
     assert ours.value.__cause__ is None
+
+
+# The Unicode White_Space property, listed one by one here and not as the ranges the code uses.
+WHITE_SPACE = [
+    0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x0020, 0x0085, 0x00A0, 0x1680,
+    0x2000, 0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200A,
+    0x2028, 0x2029, 0x202F, 0x205F, 0x3000,
+]  # fmt: skip
+# Invisible or space-like, but not White_Space: the Mongolian vowel separator, zero-width characters, the word
+# joiner and the byte order mark.
+NOT_WHITE_SPACE = [0x180E, 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF]
+SEPARATOR_CONTROLS = "".join(map(chr, (0x1C, 0x1D, 0x1E, 0x1F)))
+IDEOGRAPHIC_SPACE = chr(0x3000)
+NO_BREAK_SPACE = chr(0xA0)
+COMBINING_ACUTE = chr(0x301)
+# "금요일" as separate jamo.
+FRIDAY_DECOMPOSED = "".join(map(chr, (0x1100, 0x1173, 0x11B7, 0x110B, 0x116D, 0x110B, 0x1175, 0x11AF)))
+
+
+def test_the_white_space_list_has_the_25_code_points_of_the_property() -> None:
+    assert len(set(WHITE_SPACE)) == 25
+
+
+@pytest.mark.parametrize("code_point", WHITE_SPACE, ids=[f"U+{c:04X}" for c in WHITE_SPACE])
+def test_fold_whitespace_turns_each_white_space_character_into_a_space(code_point: int) -> None:
+    assert fold_whitespace("a" + chr(code_point) + "b") == "a b"
+
+
+def test_fold_whitespace_folds_those_25_code_points_and_no_other() -> None:
+    # Every code point but the surrogates, which are refused: one added to the set by mistake shows up here.
+    folded = [
+        code_point
+        for code_point in range(sys.maxunicode + 1)
+        if not 0xD800 <= code_point <= 0xDFFF and fold_whitespace("a" + chr(code_point) + "b") == "a b"
+    ]
+    assert folded == WHITE_SPACE
+
+
+@pytest.mark.parametrize("code_point", NOT_WHITE_SPACE, ids=[f"U+{c:04X}" for c in NOT_WHITE_SPACE])
+def test_fold_whitespace_keeps_what_is_not_white_space(code_point: int) -> None:
+    text = "a" + chr(code_point) + "b"
+    assert fold_whitespace(text) == text
+
+
+def test_fold_whitespace_keeps_the_separator_controls_that_python_calls_spaces() -> None:
+    # This is why the code cannot use str.isspace or str.split(): they would fold these four as well.
+    assert SEPARATOR_CONTROLS.isspace()
+    assert fold_whitespace("a" + SEPARATOR_CONTROLS + "b") == "a" + SEPARATOR_CONTROLS + "b"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("a b", "a b"),
+        ("a  b", "a b"),
+        ("a \t\n b", "a b"),
+        ("a\r\nb", "a b"),
+        ("a" + IDEOGRAPHIC_SPACE + NO_BREAK_SPACE + "b", "a b"),
+        ("  a b", "a b"),
+        ("a b\n", "a b"),
+        ("\n\t a  b  c \n", "a b c"),
+        ("", ""),
+        ("   ", ""),
+        ("\n\t" + IDEOGRAPHIC_SPACE, ""),
+    ],
+    ids=[
+        "one-space",
+        "two-spaces",
+        "mixed-run",
+        "crlf",
+        "ideographic-and-no-break",
+        "leading",
+        "trailing",
+        "both-ends-and-two-runs",
+        "empty",
+        "spaces-only",
+        "blank-mixed",
+    ],
+)
+def test_fold_whitespace(text: str, expected: str) -> None:
+    assert fold_whitespace(text) == expected
+
+
+def test_fold_whitespace_applies_nfc() -> None:
+    assert fold_whitespace(HANGUL_DECOMPOSED + "  " + HANGUL_DECOMPOSED) == HANGUL_COMPOSED + " " + HANGUL_COMPOSED
+
+
+def test_fold_whitespace_leaves_a_space_before_a_combining_mark() -> None:
+    # Without the space the mark would join the a, and the result would no longer be NFC.
+    folded = fold_whitespace("a \n" + COMBINING_ACUTE + "b")
+    assert folded == "a " + COMBINING_ACUTE + "b"
+    assert unicodedata.is_normalized("NFC", folded)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["a  b", " a\tb\n", HANGUL_DECOMPOSED + IDEOGRAPHIC_SPACE + "x", "", "**a**  `b`"],
+    ids=["run", "ends", "decomposed", "empty", "symbols"],
+)
+def test_fold_whitespace_twice_changes_nothing_more(text: str) -> None:
+    once = fold_whitespace(text)
+    assert fold_whitespace(once) == once
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["**금지**", "1~3일", "- 항목", "`code`", "# 제목", "> 인용", "snake_case", "A * B", "[이름](주소)", "~~취소~~"],
+    ids=["bold", "tilde", "list", "code", "heading", "quote", "underscore", "star", "link", "strike"],
+)
+def test_fold_whitespace_keeps_markdown_symbols(text: str) -> None:
+    assert fold_whitespace(text) == text
+
+
+def test_fold_whitespace_rejects_an_unpaired_surrogate() -> None:
+    with pytest.raises(SurrogateError, match="unpaired surrogate at index 2"):
+        _ = fold_whitespace("a " + LONE_SURROGATE)
+
+
+# Holds a decomposed word, so some of its pieces are cut inside a character and are not quotes of the text.
+PIECES_TEXT = "  회의 결과:\n\t" + FRIDAY_DECOMPOSED + "에는  배포하지" + IDEOGRAPHIC_SPACE + "않는다.\r\n\r\n- 단, **핫픽스**는 예외 "
+
+
+def test_a_quote_the_gate_found_is_still_in_the_text_after_both_are_folded() -> None:
+    folded = fold_whitespace(PIECES_TEXT)
+    pieces = {PIECES_TEXT[i:j] for i in range(len(PIECES_TEXT)) for j in range(i + 1, len(PIECES_TEXT) + 1)}
+    found = [piece for piece in pieces if quote_span(PIECES_TEXT, piece) is not None]
+    # Blank pieces and pieces cut inside the decomposed word are not found by the gate, so they are left out.
+    assert 1000 < len(found) < len(pieces)
+    assert [piece for piece in found if quote_norm(piece) not in folded] == []
+
+
+def test_a_piece_cut_inside_a_decomposed_character_is_not_a_quote_of_the_text() -> None:
+    # The first jamo alone: in NFC the text holds the whole syllable, so neither the gate nor the folded text has it.
+    piece = FRIDAY_DECOMPOSED[0]
+    assert piece in PIECES_TEXT
+    assert quote_span(PIECES_TEXT, piece) is None
+    assert fold_whitespace(piece) not in fold_whitespace(PIECES_TEXT)
+
+
+def test_a_quote_is_still_in_the_folded_text_when_only_its_whitespace_changed() -> None:
+    quote = "금요일에는 배포하지\n  않는다."
+    before = "회의 결과:\n  " + quote
+    after = "회의 결과: 금요일에는\n\n배포하지" + IDEOGRAPHIC_SPACE + "않는다."
+    assert quote_span(before, quote) is not None
+    # Character for character the quote is gone from the new text. Only the folded forms still match.
+    assert quote_span(after, quote) is None
+    assert quote_norm(quote) in fold_whitespace(after)
+
+
+@pytest.mark.parametrize("control", list(SEPARATOR_CONTROLS), ids=["U+001C", "U+001D", "U+001E", "U+001F"])
+def test_quote_norm_keeps_separator_controls_at_both_ends(control: str) -> None:
+    # str.strip() would remove them, because Python counts them as spaces.
+    quote = control + "a" + control
+    assert quote_norm(quote) == quote
+
+
+def test_quote_norm_is_the_folded_quote() -> None:
+    assert quote_norm("  금요일에는\n\t배포하지   않는다. ") == "금요일에는 배포하지 않는다."
+
+
+@pytest.mark.parametrize(
+    "quote",
+    ["", "   ", "\n\t", IDEOGRAPHIC_SPACE + NO_BREAK_SPACE],
+    ids=["empty", "spaces", "line-break-and-tab", "ideographic-and-no-break"],
+)
+def test_quote_norm_refuses_a_quote_that_folds_to_nothing(quote: str) -> None:
+    with pytest.raises(BlankQuoteError, match="the quote is empty after normalization"):
+        _ = quote_norm(quote)
+
+
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        ("1~3일", "13일"),
+        ("2*3", "23"),
+        ("*.py", ".py"),
+        ("snake_case", "snakecase"),
+        ("**금지**", "금지"),
+        ("ABC", "abc"),
+        (chr(0xFF21), "A"),
+    ],
+    ids=["tilde", "star", "glob", "underscore", "bold", "case", "full-width"],
+)
+def test_quotes_that_differ_in_a_symbol_case_or_width_stay_different(left: str, right: str) -> None:
+    assert quote_norm(left) != quote_norm(right)
 
 
 # RFC 8785, section 3.2.2: the sample input after parsing, and section 3.2.4: its canonical form in hexadecimal.
@@ -234,6 +431,112 @@ def test_jcs_rejects_an_unpaired_surrogate(value: JsonValue) -> None:
 def test_jcs_rejects_what_is_not_json(value: object, message: str) -> None:
     with pytest.raises(TypeError, match=message):
         _ = jcs(value)  # pyright: ignore[reportArgumentType]
+
+
+CONTENT_KEY = b"test-content-key"
+CONTENT_TEXT = "금요일에는 배포하지 않는다.\n단, 장애 대응 핫픽스는 예외로 한다."
+# openssl dgst -sha256 -hmac test-content-key over 102 bytes: the 12 of "dure.content", a zero byte and the 89 UTF-8
+# bytes of CONTENT_TEXT. Not computed with this code.
+CONTENT_DIGEST = "c6139d6b270834dc66571bde043c34c0712c68c73edc98520edde715a46c8932"
+
+QUOTE_KEY = b"test-quote-key"
+QUOTE = "금요일에는 배포하지 않는다."
+# openssl dgst -sha256 -hmac test-quote-key over 50 bytes: the 10 of "dure.quote", a zero byte and the 39 UTF-8
+# bytes of QUOTE.
+QUOTE_DIGEST = "dd1a0927052e9ada85f9e8bf2f19eaeda757faa8f0d3cf084de90f4b8f0990ba"
+
+
+def test_content_hmac_of_a_known_text() -> None:
+    assert content_hmac(CONTENT_KEY, CONTENT_TEXT).hex() == CONTENT_DIGEST
+
+
+def test_content_hmac_is_the_same_for_a_decomposed_copy() -> None:
+    decomposed = CONTENT_TEXT.replace("금요일", FRIDAY_DECOMPOSED)
+    assert decomposed != CONTENT_TEXT
+    assert content_hmac(CONTENT_KEY, decomposed).hex() == CONTENT_DIGEST
+
+
+@pytest.mark.parametrize(
+    "text",
+    [CONTENT_TEXT.replace("\n", " "), CONTENT_TEXT + " ", " " + CONTENT_TEXT, CONTENT_TEXT.replace("금요일", "토요일")],
+    ids=["line-break-as-space", "trailing-space", "leading-space", "another-word"],
+)
+def test_content_hmac_changes_with_any_character(text: str) -> None:
+    assert content_hmac(CONTENT_KEY, text).hex() != CONTENT_DIGEST
+
+
+def test_content_hmac_changes_with_the_key() -> None:
+    assert content_hmac(b"another-key", CONTENT_TEXT).hex() != CONTENT_DIGEST
+
+
+def test_content_hmac_refuses_an_empty_key() -> None:
+    with pytest.raises(ValueError, match="the HMAC key is empty"):
+        _ = content_hmac(b"", CONTENT_TEXT)
+
+
+def test_content_hmac_rejects_an_unpaired_surrogate() -> None:
+    with pytest.raises(SurrogateError):
+        _ = content_hmac(CONTENT_KEY, CONTENT_TEXT + LONE_SURROGATE)
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        QUOTE,
+        "  금요일에는\n\t배포하지   않는다. ",
+        "금요일에는" + IDEOGRAPHIC_SPACE + "배포하지\r\n않는다.",
+        FRIDAY_DECOMPOSED + "에는 배포하지 않는다.",
+    ],
+    ids=["as-it-is", "runs-and-ends", "ideographic-and-crlf", "decomposed"],
+)
+def test_quote_norm_hmac_is_the_same_however_the_quote_is_spaced_or_composed(quote: str) -> None:
+    assert quote_norm_hmac(QUOTE_KEY, quote).hex() == QUOTE_DIGEST
+
+
+@pytest.mark.parametrize(
+    "quote",
+    ["금요일에는 배포하지 않는다", "금요일에는 **배포하지** 않는다.", "금요일에는배포하지 않는다.", "토요일에는 배포하지 않는다."],
+    ids=["no-full-stop", "emphasis", "no-space", "another-word"],
+)
+def test_quote_norm_hmac_differs_for_another_quote(quote: str) -> None:
+    assert quote_norm_hmac(QUOTE_KEY, quote).hex() != QUOTE_DIGEST
+
+
+def test_quote_norm_hmac_changes_with_the_key() -> None:
+    assert quote_norm_hmac(b"another-key", QUOTE).hex() != QUOTE_DIGEST
+
+
+def test_quote_norm_hmac_refuses_a_blank_quote() -> None:
+    with pytest.raises(BlankQuoteError, match="the quote is empty after normalization"):
+        _ = quote_norm_hmac(QUOTE_KEY, " \n ")
+
+
+def test_quote_norm_hmac_refuses_an_empty_key() -> None:
+    with pytest.raises(ValueError, match="the HMAC key is empty"):
+        _ = quote_norm_hmac(b"", QUOTE)
+
+
+def test_only_the_quote_digest_folds_whitespace() -> None:
+    assert quote_norm_hmac(QUOTE_KEY, "a  b") == quote_norm_hmac(QUOTE_KEY, "a b")
+    assert content_hmac(QUOTE_KEY, "a  b") != content_hmac(QUOTE_KEY, "a b")
+
+
+def test_a_record_and_a_quote_of_the_same_bytes_get_different_digests_under_one_key() -> None:
+    # Neither NFC nor folding changes this text, so the two functions are given the same bytes to hash.
+    assert nfc(QUOTE) == quote_norm(QUOTE) == QUOTE
+    assert content_hmac(QUOTE_KEY, QUOTE) != quote_norm_hmac(QUOTE_KEY, QUOTE)
+
+
+@pytest.mark.parametrize("text_digest", [content_hmac, quote_norm_hmac], ids=["content", "quote"])
+def test_a_text_that_is_canonical_json_does_not_get_the_digest_of_that_payload(
+    text_digest: Callable[[bytes, str], bytes],
+) -> None:
+    payload: JsonValue = {"a": 1}
+    text = '{"a":1}'
+    # The text is the bytes diff_hmac hashes for this payload, and both text digests take it as it is.
+    assert jcs(payload) == text.encode()
+    assert nfc(text) == quote_norm(text) == text
+    assert text_digest(b"one-key", text) != diff_hmac(b"one-key", payload)
 
 
 KEY = b"test-diff-key"

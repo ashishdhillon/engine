@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from dure_mem.domain.text_norm import nfc
+from dure_mem.domain.text_norm import fold_whitespace, nfc
 
 
 def quote_span(text: str, quote: str) -> tuple[int, int] | None:
@@ -17,8 +17,9 @@ def quote_span(text: str, quote: str) -> tuple[int, int] | None:
     differs in spacing or case is not a quote.
     """
     wanted = nfc(quote)
-    # An empty or blank quote is in every text, so finding it proves nothing.
-    if not wanted.strip():
+    # Finding an empty or blank quote proves nothing. Blank means what it means for the normalized form of a
+    # quote, so every quote found here has such a form.
+    if not fold_whitespace(wanted):
         return None
     start = nfc(text).find(wanted)
     return None if start < 0 else (start, start + len(wanted))

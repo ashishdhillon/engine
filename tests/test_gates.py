@@ -44,6 +44,29 @@ def test_a_quote_that_is_not_in_the_text_is_not_found(quote: str) -> None:
     assert quote_span(TEXT, quote) is None
 
 
+IDEOGRAPHIC_SPACE = chr(0x3000)
+NO_BREAK_SPACE = chr(0xA0)
+SEPARATOR_CONTROL = chr(0x1C)
+
+
+@pytest.mark.parametrize(
+    "blank",
+    [" ", "\n", "\t ", IDEOGRAPHIC_SPACE, NO_BREAK_SPACE + " "],
+    ids=["space", "line-break", "tab-and-space", "ideographic", "no-break-and-space"],
+)
+def test_a_blank_quote_is_not_found_even_where_the_text_holds_it(blank: str) -> None:
+    text = "배포" + blank + "금지"
+    assert blank in text
+    assert quote_span(text, blank) is None
+
+
+def test_a_separator_control_is_not_blank() -> None:
+    # Python counts it as a space, the White_Space property does not. The gate follows the property, as the
+    # normalized form of a quote does, so what the gate finds always has a normalized form.
+    assert SEPARATOR_CONTROL.isspace()
+    assert quote_span("배포" + SEPARATOR_CONTROL + "금지", SEPARATOR_CONTROL) == (2, 3)
+
+
 def test_case_is_part_of_the_quote() -> None:
     assert quote_span("Do not deploy on Friday.", "do not deploy") is None
 
