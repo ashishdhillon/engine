@@ -37,9 +37,9 @@ def test_valid_token_gives_identity_from_the_token_row_and_the_principals_regist
     assert caller == CallerPrincipal("org-1", "alice", "team-a", "reviewer", "human", frozenset({"memory:read"}))
 
 
-def test_store_keys_tokens_by_sha256_only(world: World):
+def test_store_keys_tokens_by_their_digest_only(world: World):
     token = world.issue()
-    row = world.store.find_token(hashlib.sha256(token.encode()).digest())
+    row = world.store.find_token(IssuedToken.digest_of(token))
     assert row is not None
     assert token not in repr(row)
 
@@ -51,6 +51,7 @@ def test_an_issued_token_keeps_its_plaintext_out_of_its_repr():
 
 
 def test_an_issued_token_digest_is_what_the_verifier_looks_up():
+    # The one place the digest rule is written out: every other test reaches it through IssuedToken.digest_of.
     token = IssuedToken.new()
     assert token.digest == hashlib.sha256(token.plaintext.encode()).digest()
 

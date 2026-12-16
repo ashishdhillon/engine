@@ -55,7 +55,7 @@ CREATE TABLE IF NOT EXISTS scope_policies (
   is_core_default              boolean NOT NULL DEFAULT false,
   core_doc_globs               text[] NOT NULL DEFAULT '{}',
   policy_version               bigint NOT NULL DEFAULT 1 CHECK (policy_version >= 1),
-  updated_by                   text NOT NULL,
+  updated_by                   text NOT NULL,  -- the admin who last changed the policy, or 'seed' for the row the seed creates
   updated_at                   timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (org_id, scope_type, owner_id),
   CHECK ((scope_type = 'org' AND owner_id = '*') OR (scope_type = 'team' AND owner_id <> '*')),
@@ -169,7 +169,7 @@ CREATE TABLE IF NOT EXISTS releases (
   release_action    text NOT NULL CHECK (release_action IN (
                       'init', 'confirm', 'retract', 'unhold', 'hold', 'delete'
                     )),
-  decided_by        text NOT NULL,          -- a human principal id, or 'engine'
+  decided_by        text NOT NULL,          -- a human principal id, 'engine', or 'seed' for the init release
   created_at        timestamptz NOT NULL DEFAULT now(),
   UNIQUE (org_id, release_seq),
   CHECK ((release_action = 'init') = (parent_release_id IS NULL)),
@@ -248,7 +248,7 @@ CREATE TABLE IF NOT EXISTS decision_records (
   method                     text NOT NULL CHECK (method IN ('auto', 'decide', 'import')),
   decided_by                 text NOT NULL,             -- human: the verified caller principal; auto: 'engine'
   policy_version             bigint NOT NULL CHECK (policy_version >= 1),
-  policy_updated_by          text NOT NULL,             -- the admin who last changed that policy
+  policy_updated_by          text NOT NULL,             -- the admin who last changed that policy, or 'seed'
   policy_snapshot            jsonb NOT NULL,
   judgment                   jsonb NOT NULL,
   gates                      jsonb NOT NULL,
