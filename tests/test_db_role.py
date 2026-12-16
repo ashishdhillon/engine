@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, nullcontext
+from pathlib import Path
+from typing import Any, LiteralString
 
 import psycopg
 import pytest
 from psycopg import errors, sql
+from psycopg.abc import Query
 
 from dure_mem.errors import DbRoleError
 from dure_mem.infra.postgres.migrate import apply_migrations
 from dure_mem.infra.postgres.role_check import verify_db_role
-from tests.db import SQL_DIR, DbUnderTest
+from tests.db import SQL_DIR, DbUnderTest, api_token_insert, principal_insert, temporary_database, with_db
 
 # The ledgers dure_app may insert into but never change or remove rows from.
 APPEND_ONLY_TABLES = ("releases", "decision_records", "decision_audit_log", "deletion_receipts")
@@ -22,7 +26,8 @@ CHECKED_TABLES = (*APPEND_ONLY_TABLES, "api_tokens", "principals")
 @pytest.fixture
 def role_name(fresh_db: DbUnderTest) -> Iterator[Callable[[], str]]:
     """Gives unique names for roles a test creates. Roles are cluster-wide, so they are dropped afterwards,
-    newest first so that a member goes before the role it belongs to."""
+    newest first so that a member goes before the role it belongs to. DROP OWNED first revokes what a test
+    granted to a role, which DROP ROLE refuses to leave behind."""
     names: list[str] = []
 
     def new() -> str:
@@ -32,15 +37,38 @@ def role_name(fresh_db: DbUnderTest) -> Iterator[Callable[[], str]]:
     yield new
     with psycopg.connect(fresh_db.migrator_url, autocommit=True) as conn:
         for name in reversed(names):
-            conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(name)))
+            role = sql.Identifier(name)
+            if conn.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (name,)).fetchone() is not None:
+                conn.execute(sql.SQL("DROP OWNED BY {}").format(role))
+            conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(role))
+
+
+def _public_tables(conn: psycopg.Connection[Any]) -> list[str]:
+    rows = conn.execute("SELECT tablename::text FROM pg_tables WHERE schemaname = 'public' ORDER BY 1").fetchall()
+    return [name for (name,) in rows]
 
 
 def test_001_applies_twice_to_an_empty_database(empty_db: DbUnderTest) -> None:
     with psycopg.connect(empty_db.migrator_url) as conn:
         assert apply_migrations(conn, SQL_DIR) == ["001_init_v0_1.sql"]
-        apply_migrations(conn, SQL_DIR)
-        tables = conn.execute("SELECT count(*) FROM pg_tables WHERE schemaname = 'public'").fetchone()
-    assert tables == (20,)
+        first = _public_tables(conn)
+        assert apply_migrations(conn, SQL_DIR) == ["001_init_v0_1.sql"]
+        second = _public_tables(conn)
+    assert "releases" in first
+    assert second == first
+
+
+def test_a_failed_migration_leaves_no_database_behind(admin_url: str, tmp_path: Path) -> None:
+    (tmp_path / "001_broken.sql").write_text("CREATE TABLE t (); SELECT * FROM no_such_table;", encoding="utf-8")
+    name = f"dure_f_{uuid.uuid4().hex[:12]}"
+    with (
+        pytest.raises(errors.UndefinedTable),
+        temporary_database(admin_url, name),
+        psycopg.connect(with_db(admin_url, name)) as conn,
+    ):
+        apply_migrations(conn, tmp_path)
+    with psycopg.connect(admin_url) as conn:
+        assert conn.execute("SELECT count(*) FROM pg_database WHERE datname = %s", (name,)).fetchone() == (0,)
 
 
 def test_001_has_no_password() -> None:
@@ -60,40 +88,45 @@ def test_dure_app_role_attributes(fresh_db: DbUnderTest) -> None:
 
 @pytest.mark.parametrize("table", APPEND_ONLY_TABLES)
 @pytest.mark.parametrize("statement", ["UPDATE {} SET org_id = org_id", "DELETE FROM {}"])
-def test_app_cannot_change_append_only_tables(fresh_db: DbUnderTest, table: str, statement: str) -> None:
+def test_app_cannot_change_append_only_tables(fresh_db: DbUnderTest, table: str, statement: LiteralString) -> None:
     with psycopg.connect(fresh_db.app_url) as conn, pytest.raises(errors.InsufficientPrivilege):
-        conn.execute(statement.format(table).encode())
+        conn.execute(sql.SQL(statement).format(sql.Identifier(table)))
 
 
 @pytest.mark.parametrize(
-    ("statement", "allowed"),
+    ("statement", "expectation"),
     [
-        ("SELECT * FROM api_tokens", True),
-        ("UPDATE api_tokens SET last_used_at = now()", True),
-        ("UPDATE api_tokens SET revoked_at = now()", False),
-        ("UPDATE api_tokens SET token_hash = token_hash", False),
-        ("UPDATE api_tokens SET last_used_at = now(), scopes = scopes", False),
-        (
-            (
-                "INSERT INTO api_tokens (token_id, token_hash, org_id, principal_id, kind, scopes, created_by)"
-                " VALUES ('t', '\\x00', 'o', 'p', 'agent', '{memory:read}', 'x')"
-            ),
-            False,
-        ),
-        ("DELETE FROM api_tokens", False),
-        ("SELECT * FROM principals", True),
-        ("INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('o', 'p', 't', 'member')", False),
-        ("UPDATE principals SET role = 'admin'", False),
-        ("DELETE FROM principals", False),
+        ("SELECT * FROM api_tokens", nullcontext()),
+        ("UPDATE api_tokens SET last_used_at = now()", nullcontext()),
+        ("UPDATE api_tokens SET revoked_at = now()", pytest.raises(errors.InsufficientPrivilege)),
+        ("UPDATE api_tokens SET token_hash = token_hash", pytest.raises(errors.InsufficientPrivilege)),
+        ("UPDATE api_tokens SET last_used_at = now(), scopes = scopes", pytest.raises(errors.InsufficientPrivilege)),
+        (api_token_insert("agent"), pytest.raises(errors.InsufficientPrivilege)),
+        ("DELETE FROM api_tokens", pytest.raises(errors.InsufficientPrivilege)),
+        ("SELECT * FROM principals", nullcontext()),
+        (principal_insert("member"), pytest.raises(errors.InsufficientPrivilege)),
+        ("UPDATE principals SET role = 'admin'", pytest.raises(errors.InsufficientPrivilege)),
+        ("DELETE FROM principals", pytest.raises(errors.InsufficientPrivilege)),
+    ],
+    ids=[
+        "select-tokens",
+        "update-last-used",
+        "update-revoked",
+        "update-hash",
+        "update-last-used-and-scopes",
+        "insert-token",
+        "delete-tokens",
+        "select-principals",
+        "insert-principal",
+        "update-role",
+        "delete-principals",
     ],
 )
-def test_app_access_to_tokens_and_principals(fresh_db: DbUnderTest, statement: str, allowed: bool) -> None:
-    with psycopg.connect(fresh_db.app_url) as conn:
-        if allowed:
-            conn.execute(statement.encode())
-        else:
-            with pytest.raises(errors.InsufficientPrivilege):
-                conn.execute(statement.encode())
+def test_app_access_to_tokens_and_principals(
+    fresh_db: DbUnderTest, statement: Query, expectation: AbstractContextManager[object]
+) -> None:
+    with psycopg.connect(fresh_db.app_url) as conn, expectation:
+        conn.execute(statement)
 
 
 def test_verify_db_role_passes_for_dure_app(fresh_db: DbUnderTest) -> None:
@@ -101,10 +134,38 @@ def test_verify_db_role_passes_for_dure_app(fresh_db: DbUnderTest) -> None:
         verify_db_role(conn)
 
 
-def test_verify_db_role_stops_a_superuser(fresh_db: DbUnderTest) -> None:
+def test_verify_db_role_stops_a_superuser_without_listing_each_privilege(fresh_db: DbUnderTest) -> None:
     with psycopg.connect(fresh_db.migrator_url) as conn, pytest.raises(DbRoleError) as caught:
         verify_db_role(conn)
-    assert "super" in caught.value.problems
+    assert caught.value.problems == ("super", "createdb", "createrole", "bypassrls")
+
+
+@pytest.mark.parametrize("attribute", ["createdb", "createrole", "bypassrls"])
+def test_verify_db_role_stops_a_role_attribute(
+    fresh_db: DbUnderTest, role_name: Callable[[], str], attribute: LiteralString
+) -> None:
+    role = sql.Identifier(role_name())
+    with psycopg.connect(fresh_db.migrator_url, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT {}").format(role, sql.SQL(attribute.upper())))
+        conn.execute(sql.SQL("SET ROLE {}").format(role))
+        with pytest.raises(DbRoleError) as caught:
+            verify_db_role(conn)
+    assert attribute in caught.value.problems
+
+
+def test_verify_db_role_lists_a_stray_grant_next_to_a_role_attribute(
+    fresh_db: DbUnderTest, role_name: Callable[[], str]
+) -> None:
+    # Only a superuser holds every privilege; CREATEDB grants none, so a stray grant must still be listed.
+    role = sql.Identifier(role_name())
+    with psycopg.connect(fresh_db.migrator_url, autocommit=True) as conn:
+        conn.execute(sql.SQL("CREATE ROLE {} NOLOGIN NOINHERIT CREATEDB").format(role))
+        conn.execute(sql.SQL("GRANT DELETE ON releases TO {}").format(role))
+        conn.execute(sql.SQL("SET ROLE {}").format(role))
+        with pytest.raises(DbRoleError) as caught:
+            verify_db_role(conn)
+    assert "createdb" in caught.value.problems
+    assert "DELETE on releases" in caught.value.problems
 
 
 @pytest.mark.parametrize(
@@ -126,11 +187,10 @@ def test_verify_db_role_stops_a_superuser(fresh_db: DbUnderTest) -> None:
         *[(f"GRANT TRIGGER ON {t} TO dure_app", f"TRIGGER on {t}") for t in CHECKED_TABLES],
     ],
 )
-def test_verify_db_role_stops_an_extra_privilege(fresh_db: DbUnderTest, grant: str, problem: str) -> None:
+def test_verify_db_role_stops_an_extra_privilege(fresh_db: DbUnderTest, grant: LiteralString, problem: str) -> None:
     # Table grants live in this test's database only, so they do not leak into other tests.
     with psycopg.connect(fresh_db.migrator_url) as conn:
-        conn.execute(grant.encode())
-        conn.commit()
+        conn.execute(grant)
     with psycopg.connect(fresh_db.app_url) as conn, pytest.raises(DbRoleError) as caught:
         verify_db_role(conn)
     assert problem in caught.value.problems
@@ -186,4 +246,13 @@ def test_verify_db_role_stops_a_login_as_another_role(fresh_db: DbUnderTest) -> 
         assert users[0] != "dure_app"
         with pytest.raises(DbRoleError) as caught:
             verify_db_role(conn)
-    assert caught.value.problems == [f"logged in as {users[0]}, not as the checked role"]
+    assert caught.value.problems == (f"logged in as {users[0]}, not as the checked role",)
+
+
+def test_db_role_error_keeps_its_own_copy_of_the_problems() -> None:
+    problems = ["super"]
+    err = DbRoleError(problems)
+
+    problems.append("member of owner")
+
+    assert err.problems == ("super",)

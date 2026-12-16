@@ -2,8 +2,8 @@
 
 Isolation: each test gets its own database, cloned from a template that already has
 sql/ applied. The grants in 001 name SCHEMA public, so a per-test schema would give dure_app no privileges;
-a per-test database keeps 001 unchanged. Tests only see the fresh_db and empty_db fixtures, so switching
-to another method changes this file alone.
+a per-test database keeps 001 unchanged. Tests get their databases from the fresh_db and empty_db fixtures,
+so switching to another method changes this file alone.
 
 DURE_TEST_DB_URL points at any database on the test server, connected as the migration role (a superuser
 in compose.yaml and CI). Without it the database tests are skipped, except in CI where they fail.
@@ -18,16 +18,18 @@ from collections.abc import Iterator
 
 import psycopg
 import pytest
-from psycopg import conninfo, sql
+from psycopg import sql
 
 from dure_mem.infra.postgres.migrate import apply_migrations
 from tests.auth_world import World
-from tests.db import SQL_DIR, DbUnderTest
+from tests.db import SQL_DIR, DbUnderTest, temporary_database, with_db
 
 APP_PASSWORD = "dure-app-test-password"
 
 
-def _admin_url() -> str:
+@pytest.fixture(scope="session")
+def admin_url() -> str:
+    """DURE_TEST_DB_URL. Unset or empty skips the database tests, or fails them in CI."""
     url = os.environ.get("DURE_TEST_DB_URL")
     if not url:
         if os.environ.get("CI"):
@@ -36,69 +38,44 @@ def _admin_url() -> str:
     return url
 
 
-def _with_db(url: str, dbname: str, **override: str) -> str:
-    return conninfo.make_conninfo(url, dbname=dbname, **override)
-
-
-def _create_db(admin_url: str, name: str, template: str | None = None) -> None:
-    with psycopg.connect(admin_url, autocommit=True) as conn:
-        query = sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name))
-        if template:
-            query = sql.SQL("{} TEMPLATE {}").format(query, sql.Identifier(template))
-        conn.execute(query)
-
-
-def _drop_db(admin_url: str, name: str) -> None:
-    with psycopg.connect(admin_url, autocommit=True) as conn:
-        conn.execute(sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name)))
-
-
-def _test_db(admin_url: str, name: str) -> DbUnderTest:
+def _db_under_test(admin_url: str, name: str) -> DbUnderTest:
     return DbUnderTest(
         name=name,
-        migrator_url=_with_db(admin_url, name),
-        app_url=_with_db(admin_url, name, user="dure_app", password=APP_PASSWORD),
+        migrator_url=with_db(admin_url, name),
+        app_url=with_db(admin_url, name, user="dure_app", password=APP_PASSWORD),
     )
 
 
 @pytest.fixture(scope="session")
-def template_db(tmp_path_factory: pytest.TempPathFactory, worker_id: str) -> Iterator[str]:
+def template_db(admin_url: str, tmp_path_factory: pytest.TempPathFactory, worker_id: str) -> Iterator[str]:
     """One migrated template per xdist worker. dure_app is a cluster-wide role, so creating it and setting
-    its password are serialised across workers with a file lock."""
-    admin_url = _admin_url()
-    name = f"dure_tpl_{worker_id}_{uuid.uuid4().hex[:8]}"
+    its password are serialised across workers with a file lock. Building the template sets dure_app's
+    password to APP_PASSWORD on the whole server, so a development database on the same server loses the
+    password it had."""
     lock_path = tmp_path_factory.getbasetemp().parent / "dure_template.lock"
-    with lock_path.open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        _create_db(admin_url, name)
-        with psycopg.connect(_with_db(admin_url, name)) as conn:
-            apply_migrations(conn, SQL_DIR)
-            conn.execute(sql.SQL("ALTER ROLE dure_app PASSWORD {}").format(sql.Literal(APP_PASSWORD)))
-            conn.commit()
-        fcntl.flock(lock, fcntl.LOCK_UN)
-    yield name
-    _drop_db(admin_url, name)
+    with temporary_database(admin_url, f"dure_tpl_{worker_id}_{uuid.uuid4().hex[:8]}") as name:
+        # Closing the file releases the lock.
+        with lock_path.open("w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with psycopg.connect(with_db(admin_url, name)) as conn:
+                apply_migrations(conn, SQL_DIR)
+                _ = conn.execute(sql.SQL("ALTER ROLE dure_app PASSWORD {}").format(sql.Literal(APP_PASSWORD)))
+        yield name
 
 
 @pytest.fixture
-def fresh_db(template_db: str) -> Iterator[DbUnderTest]:
+def fresh_db(admin_url: str, template_db: str) -> Iterator[DbUnderTest]:
     """A migrated database for this test only, dropped afterwards."""
-    admin_url = _admin_url()
-    name = f"dure_t_{uuid.uuid4().hex[:12]}"
-    _create_db(admin_url, name, template=template_db)
-    yield _test_db(admin_url, name)
-    _drop_db(admin_url, name)
+    with temporary_database(admin_url, f"dure_t_{uuid.uuid4().hex[:12]}", template=template_db) as name:
+        yield _db_under_test(admin_url, name)
 
 
 @pytest.fixture
-def empty_db(template_db: str) -> Iterator[DbUnderTest]:
+def empty_db(admin_url: str, template_db: str) -> Iterator[DbUnderTest]:
     """An empty database (no migrations) for this test only. It waits for template_db so that dure_app
     already exists: a test applying 001 here must not race another worker creating the role."""
-    admin_url = _admin_url()
-    name = f"dure_e_{uuid.uuid4().hex[:12]}"
-    _create_db(admin_url, name)
-    yield _test_db(admin_url, name)
-    _drop_db(admin_url, name)
+    with temporary_database(admin_url, f"dure_e_{uuid.uuid4().hex[:12]}") as name:
+        yield _db_under_test(admin_url, name)
 
 
 @pytest.fixture

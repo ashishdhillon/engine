@@ -1,4 +1,4 @@
-# Local Postgres for development and tests. The superuser here plays the migration role (table owner);
+# Postgres for development, tests and CI. The superuser here plays the migration role (table owner);
 # the app connects as dure_app, which sql/001_init_v0_1.sql creates without a password.
 services:
   postgres:

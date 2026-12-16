@@ -24,26 +24,31 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Every Python the package classifiers name, against each supported server.
+        python: ["3.12", "3.13", "3.14"]
         pg: ["0.8.7-pg16", "0.8.7-pg17"]
-    services:
-      postgres:
-        image: pgvector/pgvector:${{ matrix.pg }}
-        env:
-          POSTGRES_USER: dure_migrator
-          POSTGRES_PASSWORD: dure_migrator
-          POSTGRES_DB: dure
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U dure_migrator -d dure"
-          --health-interval 2s
-          --health-timeout 3s
-          --health-retries 30
     env:
-      # conftest fails instead of skipping the database tests when CI is set and this is missing.
-      DURE_TEST_DB_URL: postgresql://dure_migrator:dure_migrator@localhost:5432/dure
+      # conftest fails instead of skipping the database tests when CI is set and this is missing. The user,
+      # password and database repeat compose.yaml's; 127.0.0.1 is the address compose binds the port to.
+      DURE_TEST_DB_URL: postgresql://dure_migrator:dure_migrator@127.0.0.1:5432/dure
     steps:
       - uses: actions/checkout@v4
+      # compose.yaml's service, so CI runs the same image and healthcheck as local runs.
+      - run: docker compose up -d --wait
+        env:
+          DURE_PG_TAG: ${{ matrix.pg }}
       - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
       - run: uv sync --locked
       - run: uv run pytest -n auto
+
+  # One stable check name for the branch rules, so the matrix can change without touching them. always() makes
+  # it run, and fail, when a needed job failed or was cancelled; a matrix job succeeds only if every leg did.
+  ci-passed:
+    name: CI passed
+    if: always()
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.lint.result }}" = success && test "${{ needs.test.result }}" = success

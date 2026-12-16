@@ -18,6 +18,9 @@ from psycopg.rows import dict_row
 
 from dure_mem.errors import DbRoleError
 
+# The schema every checked table lives in.
+_SCHEMA = "public"
+
 # Append-only ledgers: the app inserts rows but never changes or removes them.
 APPEND_ONLY_TABLES = ("releases", "decision_records", "decision_audit_log", "deletion_receipts")
 
@@ -44,14 +47,17 @@ _POLICIES: Mapping[str, _TablePolicy] = MappingProxyType(
 
 def verify_db_role(conn: psycopg.Connection[Any]) -> None:
     """Raise DbRoleError listing every problem, or return if the connected role is safe to serve requests."""
+    attributes = _role_attribute_problems(conn)
     missing = _missing_tables(conn)
     problems = [
-        *_role_attribute_problems(conn),
+        *attributes,
         *_login_role_problems(conn),
         *_membership_problems(conn),
         *missing,
-        # Privileges cannot be checked on a table that does not exist.
-        *([] if missing else _privilege_problems(conn)),
+        # Privileges cannot be checked on a table that does not exist. A superuser holds every privilege, and
+        # listing each one would bury the cause; the other attributes grant no table privilege, so they do not
+        # stop the checks.
+        *([] if missing or "super" in attributes else _privilege_problems(conn)),
     ]
     if problems:
         raise DbRoleError(problems)
@@ -83,7 +89,7 @@ def _membership_problems(conn: psycopg.Connection[Any]) -> list[str]:
 
 def _missing_tables(conn: psycopg.Connection[Any]) -> list[str]:
     rows = conn.execute(
-        "SELECT t FROM unnest(%s::text[]) AS t WHERE to_regclass('public.' || t) IS NULL", (list(_POLICIES),)
+        "SELECT t FROM unnest(%s::text[]) AS t WHERE to_regclass(%s || '.' || t) IS NULL", (list(_POLICIES), _SCHEMA)
     ).fetchall()
     return [f"table {t} is missing" for (t,) in rows]
 
@@ -91,22 +97,22 @@ def _missing_tables(conn: psycopg.Connection[Any]) -> list[str]:
 def _privilege_problems(conn: psycopg.Connection[Any]) -> Iterator[str]:
     for table, policy in _POLICIES.items():
         forbidden = tuple(p for p in _TABLE_PRIVILEGES if p not in policy.may)
-        yield from _table_privileges(conn, table, forbidden)
-        yield from _updatable_columns(conn, table, allowed=policy.updatable)
+        yield from _forbidden_privileges_held(conn, table, forbidden)
+        yield from _unexpected_updatable_columns(conn, table, allowed=policy.updatable)
 
 
-def _table_privileges(conn: psycopg.Connection[Any], table: str, privileges: tuple[str, ...]) -> list[str]:
+def _forbidden_privileges_held(conn: psycopg.Connection[Any], table: str, privileges: tuple[str, ...]) -> list[str]:
     found: list[str] = []
     for privilege in privileges:
         row = conn.execute(
-            "SELECT has_table_privilege(current_user, %s, %s)", (f"public.{table}", privilege)
+            "SELECT has_table_privilege(current_user, %s, %s)", (f"{_SCHEMA}.{table}", privilege)
         ).fetchone()
         if row is not None and row[0]:
             found.append(f"{privilege} on {table}")
     return found
 
 
-def _updatable_columns(conn: psycopg.Connection[Any], table: str, allowed: tuple[str, ...]) -> list[str]:
+def _unexpected_updatable_columns(conn: psycopg.Connection[Any], table: str, allowed: tuple[str, ...]) -> list[str]:
     # A table-level UPDATE grant shows up on every column, so this also catches it.
     rows = conn.execute(
         """
@@ -116,6 +122,6 @@ def _updatable_columns(conn: psycopg.Connection[Any], table: str, allowed: tuple
            AND has_column_privilege(current_user, a.attrelid, a.attnum, 'UPDATE')
          ORDER BY a.attnum
         """,
-        (f"public.{table}", list(allowed)),
+        (f"{_SCHEMA}.{table}", list(allowed)),
     ).fetchall()
     return [f"UPDATE ({row[0]}) on {table}" for row in rows]

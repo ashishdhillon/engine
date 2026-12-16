@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import Literal
 
 # What the pipeline does next depends on the reason, so it is a closed set.
@@ -20,9 +21,10 @@ class DbConnectError(Exception):
 class DbRoleError(Exception):
     """The runtime database role holds more power than the app may have, so startup stops."""
 
-    def __init__(self, problems: list[str]) -> None:
-        super().__init__("unsafe database role: " + "; ".join(problems))
-        self.problems: list[str] = problems
+    def __init__(self, problems: Sequence[str]) -> None:
+        # A copy, so the caller changing its list later does not change this error.
+        self.problems: tuple[str, ...] = tuple(problems)
+        super().__init__("unsafe database role: " + "; ".join(self.problems))
 
 
 class LlmUnavailableError(Exception):

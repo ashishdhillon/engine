@@ -41,6 +41,7 @@ testpaths = ["tests"]
 # Check against the lowest supported Python so newer-only syntax is caught.
 [tool.ruff]
 target-version = "py312"
+line-length = 120
 
 # basedpyright ignores [tool.pyright] once this section exists.
 [tool.basedpyright]
