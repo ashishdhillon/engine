@@ -11,6 +11,16 @@ from datetime import datetime
 import psycopg
 
 from dure_mem.config import MIGRATOR_URL_ENV, OperatorSettings
+from dure_mem.domain.principals import (
+    MEMBER_SEPARATOR,
+    NAME,
+    PRINCIPAL_ID,
+    TEAM_ID,
+    NameRule,
+    OperatorError,
+    OrgSeed,
+    Registration,
+)
 from dure_mem.domain.tokens import ROLES, TOKEN_KINDS, Role, ScopeError, TokenKind
 from dure_mem.errors import DbConnectError
 from dure_mem.infra.postgres import operator
@@ -32,10 +42,23 @@ _EXIT_STATUS = f"""exit status:
 Handler = Callable[[argparse.Namespace, operator.OrgOperator], None]
 
 
-def _name(text: str) -> str:
-    if not text.strip():
-        raise argparse.ArgumentTypeError("must not be blank")
-    return text
+def _checked(rule: NameRule) -> Callable[[str], str]:
+    def convert(text: str) -> str:
+        try:
+            rule.check(text)
+        except ValueError as e:
+            raise argparse.ArgumentTypeError(str(e)) from None
+        return text
+
+    return convert
+
+
+# Commands that create a principal (seed-org, principal add) apply the full id rules. Commands that name one
+# that already exists (token issue and list, set-role) take any usable name, so a principal stored before those
+# rules, or outside these commands, can still be given a token, listed or changed. Its lookup decides the rest.
+_name = _checked(NAME)
+_principal_id = _checked(PRINCIPAL_ID)
+_team_id = _checked(TEAM_ID)
 
 
 def _one_of[T: str](values: tuple[T, ...]) -> Callable[[str], T]:
@@ -52,16 +75,19 @@ _role: Callable[[str], Role] = _one_of(ROLES)
 _kind: Callable[[str], TokenKind] = _one_of(TOKEN_KINDS)
 
 
-def _member(text: str) -> operator.Member:
-    match text.split(":"):
-        case [principal_id, team_id, role] if principal_id.strip() and team_id.strip():
-            return operator.Member(principal_id, team_id, _role(role))
+def _member(text: str) -> Registration:
+    match text.split(MEMBER_SEPARATOR):
+        case [principal_id, team_id, role]:
+            try:
+                return Registration(principal_id, team_id, _role(role))
+            except ValueError as e:
+                raise argparse.ArgumentTypeError(str(e)) from None
         case _:
             raise argparse.ArgumentTypeError(f"expected ID:TEAM:ROLE, got {text!r}")
 
 
 def _seed_org(args: argparse.Namespace, op: operator.OrgOperator) -> None:
-    token = op.seed(operator.OrgSeed(args.admin, args.team, tuple(args.member)))
+    token = op.seed(OrgSeed(args.admin, args.team, tuple(args.member)))
     if token is None:
         print(f"org {op.org_id} is already seeded with these principals; nothing changed and no token was issued.")
         print("Use `dure token issue` if a token is needed.")
@@ -100,6 +126,12 @@ def _revoke_token(args: argparse.Namespace, op: operator.OrgOperator) -> None:
     print(f"revoked {args.token_id}")
 
 
+def _add_principal(args: argparse.Namespace, op: operator.OrgOperator) -> None:
+    op.add_principal(Registration(args.principal, args.team, args.role))
+    print(f"added {args.principal} to org {op.org_id} on team {args.team} as {args.role}; no token was issued.")
+    print(f"Use `dure token issue` to give {args.principal} a token.")
+
+
 def _set_role(args: argparse.Namespace, op: operator.OrgOperator) -> None:
     over_cap = op.set_role(args.principal, args.role)
     print(f"{args.principal} is now {args.role}")
@@ -113,15 +145,15 @@ def _set_role(args: argparse.Namespace, op: operator.OrgOperator) -> None:
 type Commands = argparse._SubParsersAction[argparse.ArgumentParser]  # pyright: ignore[reportPrivateUsage]
 
 
-def _add_seed_org(commands: Commands, org: argparse.ArgumentParser) -> None:
+def _seed_org_parser(commands: Commands, org: argparse.ArgumentParser) -> None:
     seed = commands.add_parser("seed-org", parents=[org], help="create an org, its first admin and the admin's token")
-    seed.add_argument("--admin", required=True, type=_name, help="principal id of the first admin")
-    seed.add_argument("--team", required=True, type=_name, help="team of the first admin")
+    seed.add_argument("--admin", required=True, type=_principal_id, help="principal id of the first admin")
+    seed.add_argument("--team", required=True, type=_team_id, help="team of the first admin")
     seed.add_argument("--member", type=_member, action="append", default=[], metavar="ID:TEAM:ROLE")
     seed.set_defaults(handler=_seed_org)
 
 
-def _add_token(commands: Commands, org: argparse.ArgumentParser) -> None:
+def _token_parsers(commands: Commands, org: argparse.ArgumentParser) -> None:
     token = commands.add_parser("token").add_subparsers(dest="action", required=True)
     issue = token.add_parser("issue", parents=[org], help="issue a token and print it once")
     issue.add_argument("--principal", required=True, type=_name)
@@ -136,8 +168,26 @@ def _add_token(commands: Commands, org: argparse.ArgumentParser) -> None:
     revoke.set_defaults(handler=_revoke_token)
 
 
-def _add_principal(commands: Commands, org: argparse.ArgumentParser) -> None:
+_PRINCIPAL_ADD_HELP = (
+    "Register one more principal in an org after `dure seed-org` has created it. The org then no longer has"
+    " exactly the principals the seed lists, so rerunning the original `dure seed-org` is refused. A principal"
+    " that is already registered is refused too; its role changes with `dure principal set-role`. No token is"
+    " issued; give the principal one with `dure token issue`."
+)
+
+
+def _principal_parsers(commands: Commands, org: argparse.ArgumentParser) -> None:
     principal = commands.add_parser("principal").add_subparsers(dest="action", required=True)
+    add = principal.add_parser(
+        "add",
+        parents=[org],
+        help="register a principal in a seeded org, without a token",
+        description=_PRINCIPAL_ADD_HELP,
+    )
+    add.add_argument("--principal", required=True, type=_principal_id)
+    add.add_argument("--team", required=True, type=_team_id)
+    add.add_argument("--role", required=True, type=_role, metavar="|".join(ROLES))
+    add.set_defaults(handler=_add_principal)
     set_role = principal.add_parser(
         "set-role", parents=[org], help="change a principal's role and list its tokens above the new cap"
     )
@@ -156,9 +206,9 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     org = argparse.ArgumentParser(add_help=False)
     org.add_argument("--org", required=True, type=_name)
-    _add_seed_org(commands, org)
-    _add_token(commands, org)
-    _add_principal(commands, org)
+    _seed_org_parser(commands, org)
+    _token_parsers(commands, org)
+    _principal_parsers(commands, org)
     return parser
 
 
@@ -173,7 +223,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with connect(settings.migrator_url, autocommit=True) as conn:
             handler(args, operator.OrgOperator(conn, args.org))
-    except (operator.OperatorError, ScopeError) as e:
+    except (OperatorError, ScopeError) as e:
         print(f"dure: {e}", file=sys.stderr)
         return EXIT_REFUSED
     except DbConnectError as e:

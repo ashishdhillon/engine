@@ -19,6 +19,13 @@ from psycopg import conninfo
 from dure_mem.adapters import cli
 from dure_mem.adapters.cli import main
 from dure_mem.config import MIGRATOR_URL_ENV
+from dure_mem.domain.principals import (
+    OperatorError,
+    OrgSeed,
+    Principals,
+    Registration,
+    UnknownOrgError,
+)
 from dure_mem.domain.tokens import IssuedToken
 from dure_mem.infra.postgres import operator
 from tests.db import DbUnderTest
@@ -133,15 +140,16 @@ def wait_until_a_session_waits_for_an_advisory_lock(db: DbUnderTest) -> None:
     pytest.fail("no session waited for the org lock")
 
 
-BOB = operator.Member("bob", "core", "member")
+BOB = Registration("bob", "core", "member")
 
 # Every operator command, called the way a library caller would, against an org seeded with SEED.
 COMMANDS: dict[str, Callable[[operator.OrgOperator], object]] = {
-    "seed-org": lambda op: op.seed(operator.OrgSeed("ada", "core", (BOB,))),
+    "seed-org": lambda op: op.seed(OrgSeed("ada", "core", (BOB,))),
     "token-issue": lambda op: op.issue_token("bob", "human", None),
     "token-list": lambda op: op.list_tokens(),
     "token-revoke": lambda op: op.revoke_token("tok_any"),
     "set-role": lambda op: op.set_role("bob", "reviewer"),
+    "principal-add": lambda op: op.add_principal(Registration("carol", "core", "member")),
 }
 
 
@@ -270,7 +278,7 @@ def test_seed_org_refuses_an_org_with_principals_but_no_init_release(
 
 
 def test_org_seed_makes_the_first_principal_an_admin() -> None:
-    assert operator.OrgSeed("ada", "core", (BOB,)).principals == {
+    assert OrgSeed("ada", "core", (BOB,)).principals == {
         "ada": ("core", "admin"),
         "bob": ("core", "member"),
     }
@@ -278,12 +286,12 @@ def test_org_seed_makes_the_first_principal_an_admin() -> None:
 
 @pytest.mark.parametrize(
     "members",
-    [(operator.Member("ada", "ops", "member"),), (BOB, operator.Member("bob", "ops", "reviewer"))],
+    [(Registration("ada", "ops", "member"),), (BOB, Registration("bob", "ops", "reviewer"))],
     ids=["admin-as-member", "member-twice"],
 )
-def test_org_seed_rejects_a_principal_listed_twice(members: tuple[operator.Member, ...]) -> None:
-    with pytest.raises(operator.OperatorError, match="listed twice"):
-        operator.OrgSeed("ada", "core", members)
+def test_org_seed_rejects_a_principal_listed_twice(members: tuple[Registration, ...]) -> None:
+    with pytest.raises(OperatorError, match="listed twice"):
+        OrgSeed("ada", "core", members)
 
 
 @pytest.mark.parametrize(
@@ -299,12 +307,53 @@ def test_org_seed_rejects_a_principal_listed_twice(members: tuple[operator.Membe
     ],
     ids=["same", "other-order", "member-missing", "extra-member", "role-differs", "team-differs", "empty"],
 )
-def test_org_seed_matches_only_the_same_principal_table(current: operator.Principals, same: bool) -> None:
-    assert operator.OrgSeed("ada", "core", (BOB,)).matches(current) is same
+def test_org_seed_matches_only_the_same_principal_table(current: Principals, same: bool) -> None:
+    assert OrgSeed("ada", "core", (BOB,)).matches(current) is same
+
+
+@pytest.mark.parametrize(
+    ("principal_id", "team_id", "role", "problem"),
+    [
+        ("   ", "core", "member", "blank"),
+        ("dave", "", "member", "blank"),
+        (" dave", "core", "member", "surrounding spaces"),
+        ("dave", "core ", "member", "surrounding spaces"),
+        ("da\x00ve", "core", "member", "printable"),
+        ("da\tve", "core", "member", "printable"),
+        ("dave", "co\nre", "member", "printable"),
+        ("*", "core", "member", "reserved"),
+        ("seed", "core", "member", "reserved"),
+        ("engine", "core", "member", "reserved"),
+        ("Seed", "core", "member", "reserved"),
+        ("ENGINE", "core", "member", "reserved"),
+        ("dave", "*", "member", "reserved"),
+        ("da:ve", "core", "member", "':'"),
+        ("dave", "co:re", "member", "':'"),
+        ("dave", "core", "superadmin", "role"),
+    ],
+    ids=[
+        "blank-id", "empty-team", "id-spaces", "team-spaces", "nul", "tab", "newline",
+        "id-wildcard", "id-seed", "id-engine", "id-seed-capitalised", "id-engine-upper", "team-wildcard",
+        "id-colon", "team-colon", "role",
+    ],
+)
+def test_registration_refuses_unusable_values(principal_id: str, team_id: str, role: str, problem: str) -> None:
+    with pytest.raises(ValueError, match=problem):
+        Registration(principal_id, team_id, role)  # pyright: ignore[reportArgumentType]  # a bad role is the point
+
+
+def test_registration_allows_a_reserved_word_inside_a_name() -> None:
+    assert Registration("seeder", "engine-team", "member").principal_id == "seeder"
+
+
+@pytest.mark.parametrize(("admin_id", "admin_team"), [("seed", "core"), ("ada", "*"), (" ada", "core")])
+def test_org_seed_refuses_an_unusable_first_admin(admin_id: str, admin_team: str) -> None:
+    with pytest.raises(ValueError):
+        OrgSeed(admin_id, admin_team)
 
 
 def test_org_seed_principals_are_read_only() -> None:
-    principals = operator.OrgSeed("ada", "core").principals
+    principals = OrgSeed("ada", "core").principals
     with pytest.raises(TypeError):
         principals["eve"] = ("core", "admin")  # pyright: ignore[reportIndexIssue]  # the write is the point
 
@@ -495,6 +544,28 @@ def test_set_role_rejects_unregistered_principals(db: DbUnderTest, capsys) -> No
     assert "not registered" in err
 
 
+# Commands that name an existing principal, each with the first line it prints on success.
+NAMING_COMMANDS = {
+    "set-role": (("principal", "set-role", "--role", "reviewer"), "{id} is now reviewer"),
+    "token-issue": (("token", "issue", "--kind", "human"), "token (shown once, store it now):"),
+    "token-list": (("token", "list"), ""),
+}
+
+
+@pytest.mark.parametrize("command", list(NAMING_COMMANDS))
+@pytest.mark.parametrize("principal_id", ["engine", "Seed", "a:b"], ids=["reserved", "reserved-capitalised", "colon"])
+def test_commands_that_name_a_principal_reach_a_stored_id_the_rules_now_refuse(
+    db: DbUnderTest, capsys, principal_id: str, command: str
+) -> None:
+    # Written outside the commands, as a principal stored before the id rules would be.
+    run(capsys, *SEED)
+    execute(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', %s, 'core', 'member')", principal_id)
+    words, first_line = NAMING_COMMANDS[command]
+    code, out, err = run(capsys, *words, "--org", "acme", "--principal", principal_id)
+    assert code == 0, err
+    assert out.splitlines()[:1] == ([first_line.format(id=principal_id)] if first_line else [])
+
+
 def test_set_role_refuses_to_demote_the_last_admin(db: DbUnderTest, capsys) -> None:
     run(capsys, *SEED)
     code, _, err = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "ada", "--role", "reviewer")
@@ -538,7 +609,7 @@ def test_last_admin_guard_sees_a_demotion_committed_while_it_waited(db: DbUnderT
                 demotion = pool.submit(op.set_role, "ada", "member")
                 wait_until_a_session_waits_for_an_advisory_lock(db)
                 other.execute("UPDATE principals SET role = 'member' WHERE org_id = 'acme' AND principal_id = 'bob'")
-            with pytest.raises(operator.OperatorError, match="last admin"):
+            with pytest.raises(OperatorError, match="last admin"):
                 demotion.result(timeout=10)
     assert query(db, "SELECT principal_id FROM principals WHERE org_id = 'acme' AND role = 'admin'") == [("ada",)]
 
@@ -562,6 +633,106 @@ def test_set_role_lists_the_active_tokens_over_the_new_cap(db: DbUnderTest, caps
     assert within not in out
 
 
+# --- principal add ----------------------------------------------------------------------------------------
+
+ADD_CAROL = ("principal", "add", "--org", "acme", "--principal", "carol", "--team", "web", "--role", "reviewer")
+
+
+def test_principal_add_registers_a_principal_without_a_token(db: DbUnderTest, capsys) -> None:
+    run(capsys, *SEED)
+    tokens = query(db, "SELECT * FROM api_tokens ORDER BY token_id")
+    code, out, _ = run(capsys, *ADD_CAROL)
+    assert code == 0
+    assert out == (
+        "added carol to org acme on team web as reviewer; no token was issued.\n"
+        "Use `dure token issue` to give carol a token.\n"
+    )
+    assert query(db, "SELECT principal_id, team_id, role FROM principals ORDER BY principal_id") == [
+        ("ada", "core", "admin"),
+        ("bob", "core", "member"),
+        ("carol", "web", "reviewer"),
+    ]
+    assert query(db, "SELECT * FROM api_tokens ORDER BY token_id") == tokens
+
+
+def test_added_principal_gets_tokens_within_its_role_cap(db: DbUnderTest, capsys) -> None:
+    run(capsys, *SEED)
+    run(capsys, *ADD_CAROL)
+    token = issue(capsys, "carol")
+    assert issued_scopes(db, token) == {
+        "memory:read",
+        "memory:write:personal",
+        "memory:write:team",
+        "memory:decide",
+        "memory:retract",
+    }
+
+
+def test_principal_add_refuses_an_unknown_org(db: DbUnderTest, capsys) -> None:
+    code, out, err = run(capsys, *ADD_CAROL)
+    assert code == 1
+    assert err == "dure: org acme does not exist\n"
+    assert out == ""
+    assert snapshot(db) == NOTHING
+
+
+def test_principal_add_refuses_a_registered_principal(db: DbUnderTest, capsys) -> None:
+    run(capsys, *SEED)
+    before = snapshot(db)
+    code, out, err = run(
+        capsys, "principal", "add", "--org", "acme", "--principal", "bob", "--team", "web", "--role", "admin"
+    )
+    assert code == 1
+    assert err == "dure: already registered in org acme: bob\n"
+    assert out == ""
+    assert snapshot(db) == before
+
+
+def test_principal_add_counts_an_org_without_its_init_release_as_unknown(db: DbUnderTest, capsys) -> None:
+    # The principal is already in the table, so only the org check, run first, can give this answer.
+    execute(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'bob', 'core', 'admin')")
+    before = snapshot(db)
+    code, _, err = run(
+        capsys, "principal", "add", "--org", "acme", "--principal", "bob", "--team", "core", "--role", "member"
+    )
+    assert code == 1
+    assert err == "dure: org acme does not exist\n"
+    assert snapshot(db) == before
+
+
+def test_principal_add_can_add_an_admin_who_lets_the_first_admin_step_down(db: DbUnderTest, capsys) -> None:
+    run(capsys, *SEED)
+    code, _, _ = run(
+        capsys, "principal", "add", "--org", "acme", "--principal", "carol", "--team", "core", "--role", "admin"
+    )
+    assert code == 0
+    code, _, _ = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "ada", "--role", "member")
+    assert code == 0
+    assert query(db, "SELECT principal_id FROM principals WHERE role = 'admin'") == [("carol",)]
+
+
+def test_principal_add_library_call_refuses_an_unseeded_org(db: DbUnderTest) -> None:
+    with autocommit(db) as conn, pytest.raises(UnknownOrgError):
+        operator.OrgOperator(conn, "acme").add_principal(Registration("carol", "core", "member"))
+    assert snapshot(db) == NOTHING
+
+
+def test_operator_refuses_an_unusable_org_id(db: DbUnderTest) -> None:
+    with autocommit(db) as conn, pytest.raises(ValueError, match="surrounding spaces"):
+        operator.OrgOperator(conn, "acme ")
+
+
+def test_principal_add_help_says_how_it_relates_to_seed_org_and_set_role(capsys) -> None:
+    with pytest.raises(SystemExit) as exited:
+        main(["principal", "add", "--help"])
+    assert exited.value.code == 0
+    out = " ".join(capsys.readouterr().out.split())
+    assert "after `dure seed-org`" in out
+    assert "rerunning the original `dure seed-org` is refused" in out
+    assert "`dure principal set-role`" in out
+    assert "`dure token issue`" in out
+
+
 # --- every command ----------------------------------------------------------------------------------------
 
 
@@ -575,13 +746,64 @@ def test_set_role_lists_the_active_tokens_over_the_new_cap(db: DbUnderTest, caps
         ("token", "list", "--org", ""),
         ("token", "revoke", "--org", "acme", "--token-id", ""),
         ("principal", "set-role", "--org", "acme", "--principal", "", "--role", "admin"),
+        ("principal", "add", "--org", "acme", "--principal", " ", "--team", "core", "--role", "member"),
+        ("principal", "add", "--org", "acme", "--principal", "carol", "--team", "", "--role", "member"),
     ],
-    ids=["org", "admin", "team", "member-team", "list-org", "token-id", "principal"],
+    ids=["org", "admin", "team", "member-team", "list-org", "token-id", "principal", "add-principal", "add-team"],
 )
 def test_blank_names_are_usage_errors(db: DbUnderTest, argv: tuple[str, ...]) -> None:
     with pytest.raises(SystemExit) as exited:
         main(list(argv))
     assert exited.value.code == 2
+    assert snapshot(db) == NOTHING
+
+
+def _add(principal: str = "carol", team: str = "core", role: str = "member", org: str = "acme") -> tuple[str, ...]:
+    return ("principal", "add", "--org", org, "--principal", principal, "--team", team, "--role", role)
+
+
+def _seed(admin: str = "ada", team: str = "core", *members: str) -> tuple[str, ...]:
+    argv = ("seed-org", "--org", "acme", "--admin", admin, "--team", team)
+    return argv + tuple(arg for member in members for arg in ("--member", member))
+
+
+UNUSABLE_ARGUMENTS = {
+    "add-principal-wildcard": _add(principal="*"),
+    "add-principal-seed": _add(principal="seed"),
+    "add-principal-engine": _add(principal="engine"),
+    "add-principal-seed-capitalised": _add(principal="Seed"),
+    "add-principal-engine-upper": _add(principal="ENGINE"),
+    "add-principal-colon": _add(principal="a:b"),
+    "add-team-colon": _add(team="co:re"),
+    "add-team-wildcard": _add(team="*"),
+    "add-principal-nul": _add(principal="carol\x00"),
+    "add-principal-tab": _add(principal="carol\tada"),
+    "add-principal-newline": _add(principal="carol\ntok_forged"),
+    "add-principal-spaces": _add(principal=" bob "),
+    "add-team-spaces": _add(team="core "),
+    "add-org-nul": _add(org="ac\x00me"),
+    "add-role": _add(role="owner"),
+    "set-role-role": ("principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "owner"),
+    "list-principal-tab": ("token", "list", "--org", "acme", "--principal", "bob\tx"),
+    "seed-admin-seed": _seed(admin="seed"),
+    "seed-admin-seed-capitalised": _seed(admin="Seed"),
+    "seed-member-engine-upper": _seed("ada", "core", "ENGINE:core:member"),
+    "seed-admin-colon": _seed(admin="a:b"),
+    "seed-team-colon": _seed(team="co:re"),
+    "seed-team-wildcard": _seed(team="*"),
+    "seed-admin-newline": _seed(admin="ada\nx"),
+    "seed-member-engine": _seed("ada", "core", "engine:core:member"),
+    "seed-member-team-wildcard": _seed("ada", "core", "bob:*:member"),
+    "seed-member-spaces": _seed("ada", "core", "bob :core:member"),
+}
+
+
+@pytest.mark.parametrize("argv", list(UNUSABLE_ARGUMENTS.values()), ids=list(UNUSABLE_ARGUMENTS))
+def test_unusable_arguments_are_usage_errors(db: DbUnderTest, capsys, argv: tuple[str, ...]) -> None:
+    with pytest.raises(SystemExit) as exited:
+        main(list(argv))
+    assert exited.value.code == 2
+    assert "error: argument" in capsys.readouterr().err
     assert snapshot(db) == NOTHING
 
 
@@ -608,8 +830,9 @@ def test_commands_need_the_migrator_url(
         ("token", "list", "--org", "acme"),
         ("token", "revoke", "--org", "acme", "--token-id", "tok_unknown"),
         ("principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "admin"),
+        ("principal", "add", "--org", "acme", "--principal", "carol", "--team", "core", "--role", "member"),
     ],
-    ids=["seed-org", "token-issue", "token-list", "token-revoke", "set-role"],
+    ids=["seed-org", "token-issue", "token-list", "token-revoke", "set-role", "principal-add"],
 )
 def test_app_role_credentials_cannot_run_operator_commands(
     fresh_db: DbUnderTest, capsys, monkeypatch: pytest.MonkeyPatch, argv: tuple[str, ...]
