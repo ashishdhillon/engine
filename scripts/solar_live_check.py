@@ -9,7 +9,6 @@ The report holds raw responses, so write it outside the repository:
     uv run python scripts/solar_live_check.py /tmp/solar-live-check.json
 """
 
-import hmac
 import json
 import os
 import sys
@@ -21,13 +20,9 @@ from typing import Any
 from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmUnavailableError
-from dure_mem.infra.upstage import llm_client
-from dure_mem.infra.upstage.llm_client import (
-    PINNED_MODEL_ID,
-    HttpResponse,
-    SolarLlm,
-    urllib_transport,
-)
+from dure_mem.infra.upstage.llm_client import PINNED_MODEL_ID, SolarLlm, hmac_sha256
+from dure_mem.infra.upstage.pricing import PRICES
+from dure_mem.infra.upstage.transport import HttpResponse, urllib_transport
 from dure_mem.ports.ledger import LedgerRow
 from dure_mem.ports.llm import ExistingKnowledgeBrief, ExtractedClaimDraft
 
@@ -64,11 +59,10 @@ def main(out_path: str) -> int:
     run_key = os.urandom(32)  # throwaway key: this run's ledger rows go nowhere
     settings = LlmSettings.from_env()
     llm = SolarLlm(
-        settings.api_key,
-        budget_usd=settings.budget_usd,
+        settings,
         transport=recording,
         ledger=rows.append,
-        prompt_hmac=lambda b: hmac.new(run_key, b, "sha256").digest(),
+        prompt_hmac=hmac_sha256(run_key),
     )
     if llm.budget_usd is None:
         print("set DURE_LLM_BUDGET_USD for a live run", file=sys.stderr)
@@ -86,7 +80,7 @@ def main(out_path: str) -> int:
         except LlmUnavailableError as e:
             results["error"] = {"reason": e.reason, "message": str(e)}
 
-        bands = {b.id: b for b in llm_client.PRICES}
+        bands = {b.id: b for b in PRICES}
         used_bands = sorted({r.price_table_id for r in rows})
         report = {
             "ran_at": datetime.now(UTC).isoformat(),

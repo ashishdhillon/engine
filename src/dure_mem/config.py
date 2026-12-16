@@ -174,7 +174,7 @@ LLM_BUDGET_ENV = "DURE_LLM_BUDGET_USD"
 
 def llm_api_key_problem(api_key: str) -> str | None:
     """Why the key cannot be sent as a header, or None. http.client rejects such a key only when the request is sent,
-    and its message prints the whole header, so both LlmSettings and SolarLlm check it up front."""
+    and its message prints the whole header, so LlmSettings checks it up front."""
     if not api_key:
         return "is empty"
     if not api_key.isascii() or not api_key.isprintable() or " " in api_key:
@@ -184,16 +184,31 @@ def llm_api_key_problem(api_key: str) -> str | None:
 
 @dataclass(frozen=True)
 class LlmSettings:
-    """The Upstage API key and the cost cap in USD. No cap (None) is for development only."""
+    """The Upstage API key, the cost cap in USD (None, no cap, is for development only), the endpoint and the
+    concurrency limits. Only the key and the cap are read from the environment; the rest keep their defaults unless
+    built in code. The concurrency limits are per process: the provider's rate limit is per API key, so
+    max_concurrent_per_key caps all orgs together, and max_concurrent_per_org keeps one org from taking it all."""
 
     api_key: str = field(repr=False)
     budget_usd: float | None
+    model: str = "solar-mini-4-5"
+    base_url: str = "https://api.upstage.ai/v1"
+    max_tokens: int = 2048
+    timeout: float = 60.0  # seconds per request
+    max_concurrent_per_org: int = 4
+    max_concurrent_per_key: int = 8
 
     def __post_init__(self) -> None:
         if problem := llm_api_key_problem(self.api_key):
             raise ValueError(f"the LLM API key {problem}: check {LLM_KEY_ENV}")
         if self.budget_usd is not None and not (math.isfinite(self.budget_usd) and self.budget_usd >= 0):
             raise ValueError(f"{LLM_BUDGET_ENV} must be a finite number >= 0, got {self.budget_usd!r}")
+        for name, limit in (
+            ("max_concurrent_per_org", self.max_concurrent_per_org),
+            ("max_concurrent_per_key", self.max_concurrent_per_key),
+        ):
+            if limit < 1:  # a limit of 0 would make every call wait forever for a slot
+                raise ValueError(f"{name} must be at least 1, got {limit}")
 
     @classmethod
     def from_env(cls) -> LlmSettings:

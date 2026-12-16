@@ -256,6 +256,13 @@ def test_llm_settings_refuse_a_key_that_cannot_be_sent_and_name_the_variable(key
         LlmSettings(api_key=key, budget_usd=None)
 
 
+@pytest.mark.parametrize("key", ["", "test-key\n", "test-key\r\n", "test key", "test\tkey", "test-kéy"])
+def test_llm_settings_refuse_a_key_that_cannot_go_in_a_header_without_showing_it(key: str) -> None:
+    with pytest.raises(ValueError) as e:
+        LlmSettings(api_key=key, budget_usd=None)
+    assert "test" not in str(e.value)
+
+
 def test_llm_api_key_problem_accepts_a_printable_ascii_key() -> None:
     assert llm_api_key_problem("up_abc-123.XYZ") is None
 
@@ -272,4 +279,28 @@ def test_llm_settings_built_in_code_follow_the_same_budget_rule(budget: float) -
 
 
 def test_llm_settings_repr_hides_the_key() -> None:
-    assert repr(LlmSettings(api_key="s3cret-key", budget_usd=1.0)) == "LlmSettings(budget_usd=1.0)"
+    assert "s3cret-key" not in repr(LlmSettings(api_key="s3cret-key", budget_usd=1.0))
+
+
+def test_llm_settings_default_to_solar_mini_and_its_limits() -> None:
+    settings = LlmSettings(api_key="test-key", budget_usd=None)
+    assert (settings.model, settings.base_url, settings.max_tokens, settings.timeout) == (
+        "solar-mini-4-5",
+        "https://api.upstage.ai/v1",
+        2048,
+        60.0,
+    )
+    assert (settings.max_concurrent_per_org, settings.max_concurrent_per_key) == (4, 8)
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_llm_settings_refuse_an_org_concurrency_limit_below_one(limit: int) -> None:
+    """A limit of 0 would make every call wait forever for a slot."""
+    with pytest.raises(ValueError, match="max_concurrent_per_org"):
+        _ = LlmSettings(api_key="test-key", budget_usd=None, max_concurrent_per_org=limit)
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_llm_settings_refuse_a_key_concurrency_limit_below_one(limit: int) -> None:
+    with pytest.raises(ValueError, match="max_concurrent_per_key"):
+        _ = LlmSettings(api_key="test-key", budget_usd=None, max_concurrent_per_key=limit)
