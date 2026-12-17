@@ -14,6 +14,7 @@ from dure_mem.config import MIGRATOR_URL_ENV, OperatorSettings
 from dure_mem.domain.principals import (
     MEMBER_SEPARATOR,
     NAME,
+    ORG_ID,
     PRINCIPAL_ID,
     TEAM_ID,
     NameRule,
@@ -63,7 +64,9 @@ def _checked(rule: NameRule) -> Callable[[str], str]:
 # Commands that create a principal (seed-org, principal add) apply the full id rules. Commands that name one
 # that already exists (token issue and list, set-role) take any usable name, so a principal stored before those
 # rules, or outside these commands, can still be given a token, listed or changed. Its lookup decides the rest.
+# Every command checks --org with ORG_ID, the rule of the identity values, so an org it creates is usable there.
 _name = _checked(NAME)
+_org_id = _checked(ORG_ID)
 _principal_id = _checked(PRINCIPAL_ID)
 _team_id = _checked(TEAM_ID)
 
@@ -213,7 +216,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.set_defaults(scope=None)  # only `token issue` takes --scope; _parse_args reads it for every command
     commands = parser.add_subparsers(dest="command", required=True)
     org = argparse.ArgumentParser(add_help=False)
-    org.add_argument("--org", required=True, type=_name)
+    org.add_argument("--org", required=True, type=_org_id)
     _seed_org_parser(commands, org)
     _token_parsers(commands, org)
     _principal_parsers(commands, org)

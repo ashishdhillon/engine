@@ -19,6 +19,7 @@ from psycopg import conninfo
 from dure_mem.adapters import cli
 from dure_mem.adapters.cli import main
 from dure_mem.config import MIGRATOR_URL_ENV
+from dure_mem.domain.models import CallerPrincipal, InternalCapability, ScopeRef
 from dure_mem.domain.principals import (
     OperatorError,
     OrgSeed,
@@ -766,9 +767,58 @@ def test_principal_add_library_call_refuses_an_unseeded_org(db: DbUnderTest) -> 
     assert snapshot(db) == NOTHING
 
 
-def test_operator_refuses_an_unusable_org_id(db: DbUnderTest) -> None:
-    with autocommit(db) as conn, pytest.raises(ValueError, match="surrounding spaces"):
-        operator_registry.OrgOperator(conn, "acme ")
+# The operator commands and the domain models (CallerPrincipal, ScopeRef, InternalCapability) check an org id with
+# one rule (ORG_ID). An org the operator seeds is usable by its callers, its scopes and its internal capabilities,
+# and an org id the operator refuses is refused by a caller with the same message.
+def _seed_org(org_id: str) -> list[str]:
+    return ["seed-org", "--org", org_id, "--admin", "ada", "--team", "core"]
+
+
+def _caller_in(org_id: str) -> CallerPrincipal:
+    return CallerPrincipal(org_id, "ada", "core", "admin", "human", frozenset({"memory:read"}))
+
+
+@pytest.mark.parametrize("org_id", ["acme:eu", "*", "ACME"], ids=["separator", "star", "upper-case"])
+def test_an_org_the_operator_seeds_is_usable_by_its_callers(
+    db: DbUnderTest, capsys: pytest.CaptureFixture[str], org_id: str
+) -> None:
+    code, _, _ = run(capsys, *_seed_org(org_id))
+    caller = _caller_in(org_id)
+    scope = ScopeRef(org_id, "org", "*")
+    capability = InternalCapability("auto_confirm", org_id, "r")
+
+    assert code == 0
+    assert query(db, "SELECT org_id FROM release_pointers") == [(org_id,)]
+    assert caller.org_id == org_id
+    assert scope.org_id == org_id
+    assert capability.org_id == org_id
+
+
+@pytest.mark.parametrize(
+    ("org_id", "problem"),
+    [
+        ("", "org id must not be blank"),
+        ("acme ", "org id must not have surrounding spaces, got 'acme '"),
+        ("ac\tme", "org id must be printable, got 'ac\\tme'"),
+    ],
+    ids=["blank", "padded", "unprintable"],
+)
+def test_the_operator_and_its_callers_refuse_an_org_id_with_one_message(
+    db: DbUnderTest, capsys: pytest.CaptureFixture[str], org_id: str, problem: str
+) -> None:
+    with pytest.raises(SystemExit) as exited:
+        _ = main(_seed_org(org_id))
+    err = capsys.readouterr().err
+    with autocommit(db) as conn, pytest.raises(ValueError) as operator_refused:
+        _ = operator_registry.OrgOperator(conn, org_id)
+    with pytest.raises(ValueError) as caller_refused:
+        _ = _caller_in(org_id)
+
+    assert exited.value.code == 2
+    assert f"argument --org: {problem}" in err
+    assert str(operator_refused.value) == problem
+    assert str(caller_refused.value) == f"invalid caller principal: {problem}"
+    assert snapshot(db) == NOTHING
 
 
 def test_principal_add_help_says_how_it_relates_to_seed_org_and_set_role(capsys) -> None:

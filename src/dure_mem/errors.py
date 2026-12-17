@@ -39,6 +39,45 @@ class LlmUnavailableError(Exception):
         self.reason: LlmFailureReason = reason
 
 
+class StoreError(Exception):
+    """A storage-layer failure. retryable tells the caller whether running the same request again may
+    succeed. sqlstate is the server's error code when there is one. The message is the engine's own; the
+    driver exception may remain as __cause__ for the server log, so never show the cause to a caller."""
+
+    retryable: bool = False
+
+    def __init__(self, message: str, *, sqlstate: str | None = None) -> None:
+        super().__init__(message)
+        self.sqlstate: str | None = sqlstate
+
+
+class StoreAccessError(StoreError):
+    """The store refused to open a transaction: no valid caller, admin review for a caller who is not an
+    admin, or an internal capability for another org. The entry checks should have stopped the request
+    first, so this is a server bug, not a caller error."""
+
+
+class StoreUnavailableError(StoreError):
+    """No connection could be had, or it was lost. A connection lost inside a write transaction is not
+    retryable, because the write may or may not have committed."""
+
+    def __init__(self, message: str, *, retryable: bool, sqlstate: str | None = None) -> None:
+        super().__init__(message, sqlstate=sqlstate)
+        self.retryable: bool = retryable
+
+
+class LockTimeoutError(StoreError):
+    """A row or advisory lock wait passed lock_timeout. The transaction cannot commit and is rolled back when
+    its block ends, so running the request again is safe, in a write transaction too."""
+
+    retryable: bool = True
+
+
+class CommitRefusedError(StoreError):
+    """A failure inside the transaction was caught and the block still ended normally. The transaction was
+    rolled back instead of committing a partial write; the first caught failure is the cause."""
+
+
 # The codes a tool call can fail with. app/ services decide several of them (a stale change set, a
 # self-approval), so they live here rather than in the MCP adapter.
 ErrorCode = Literal[

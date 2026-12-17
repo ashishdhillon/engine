@@ -15,7 +15,7 @@ from psycopg.pq import TransactionStatus
 from psycopg.rows import kwargs_row
 
 from dure_mem.domain.principals import (
-    NAME,
+    ORG_ID,
     ORG_WIDE_OWNER,
     SEED_ACTOR,
     AlreadyRegisteredError,
@@ -273,7 +273,7 @@ class OrgOperator:
     org_id: str
 
     def __post_init__(self) -> None:
-        NAME.check(self.org_id)
+        ORG_ID.check(self.org_id)
 
     def seed(self, seed: OrgSeed) -> str | None:
         """Create the org from the seed and issue the first admin's human token. Returns None, and issues no

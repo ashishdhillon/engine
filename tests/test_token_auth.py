@@ -76,9 +76,9 @@ GOOD_CALLER: dict[str, Any] = {
 @pytest.mark.parametrize(
     ("field", "value", "problem"),
     [
-        ("org_id", "", "org_id is blank"),
-        ("principal_id", "  ", "principal_id is blank"),
-        ("team_id", None, "team_id is blank"),
+        ("org_id", "", "org id must not be blank"),
+        ("principal_id", "  ", "principal id must not be blank"),
+        ("team_id", None, "team id must be a string, got NoneType"),
         ("role", "owner", "role 'owner' is not one of"),
         ("token_kind", "robot", "token_kind 'robot' is not one of"),
         ("scopes", {"memory:read"}, "scopes must be a frozenset of known scopes"),
@@ -94,7 +94,9 @@ def test_a_caller_principal_refuses_invalid_fields(field: str, value: object, pr
 
 def test_a_caller_principal_reports_every_problem_at_once():
     fields: dict[str, Any] = {**GOOD_CALLER, "org_id": "", "principal_id": "", "team_id": ""}
-    with pytest.raises(ValueError, match="org_id is blank; principal_id is blank; team_id is blank"):
+    with pytest.raises(
+        ValueError, match="org id must not be blank; principal id must not be blank; team id must not be blank"
+    ):
         _ = CallerPrincipal(**fields)
 
 
