@@ -6,7 +6,7 @@ Every psycopg and psycopg_pool error raised inside the store's transactions leav
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
@@ -22,11 +22,13 @@ from dure_mem.errors import (
     StoreError,
     StoreUnavailableError,
 )
+from dure_mem.infra.postgres.connection_type import Connection
 
 logger = logging.getLogger(__name__)
 
-Conn = psycopg.Connection[Any]
 Query = sql.SQL | sql.Composed
+# A row read by column name. psycopg types the values Any; the repository that names a column knows its type.
+type Row = dict[str, Any]  # pyright: ignore[reportExplicitAny]
 
 _ENDED = "this unit of work has ended; open a new transaction"
 
@@ -49,7 +51,7 @@ def store_error(exc: psycopg.Error, *, broken: bool, writing: bool) -> StoreErro
             return StoreError(f"the database refused the request ({type(exc).__name__})", sqlstate=exc.sqlstate)
 
 
-def _rollback(conn: Conn) -> None:
+def _rollback(conn: Connection) -> None:
     """Roll back without replacing the error that caused it: a driver error from the rollback is logged."""
     try:
         conn.rollback()
@@ -62,9 +64,10 @@ class Session:
     whether a statement may still start and whether the transaction may commit, and after commit or rollback
     it refuses any further use."""
 
-    def __init__(
+    # Everything after caller is keyword-only and set once per transaction by PgStore.
+    def __init__(  # noqa: PLR0913
         self,
-        conn: Conn,
+        conn: Connection,
         caller: CallerPrincipal,
         *,
         admin_review: bool,
@@ -72,7 +75,7 @@ class Session:
         deadline: float,
         clock: Callable[[], float],
     ) -> None:
-        self._conn: Conn | None = conn
+        self._conn: Connection | None = conn
         self._caller: CallerPrincipal = caller
         self._admin_review: bool = admin_review
         self._writing: bool = writing
@@ -88,13 +91,13 @@ class Session:
     def admin_review(self) -> bool:
         return self._admin_review
 
-    def _open_conn(self) -> Conn:
+    def _open_conn(self) -> Connection:
         if self._conn is None:
             raise StoreError(_ENDED)
         return self._conn
 
     @contextmanager
-    def guarded(self) -> Iterator[None]:
+    def guarded(self) -> Generator[None]:
         """Wrap one repository call. The first failure, of any kind, is remembered so the transaction cannot
         commit after the caller catches it, and a driver error leaves as a StoreError. Nesting is harmless:
         an inner guard has already translated the error, and only the first failure is kept."""
@@ -113,7 +116,7 @@ class Session:
         if self._failure is None:
             self._failure = failure
 
-    def fetch(self, query: Query, params: Mapping[str, object]) -> list[dict[str, Any]]:
+    def fetch(self, query: Query, params: Mapping[str, object]) -> list[Row]:
         """Run one statement and return its rows by name, guarded like a repository call. No statement starts
         after the deadline, so a block of short statements cannot hold its locks without limit."""
         with self.guarded():
@@ -141,7 +144,7 @@ class Session:
         """Roll back and end the session; the error that caused it stays the one raised."""
         _rollback(self._end())
 
-    def _end(self) -> Conn:
+    def _end(self) -> Connection:
         conn = self._open_conn()
         self._conn = None
         return conn

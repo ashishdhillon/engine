@@ -9,6 +9,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
+from typing import override
 
 import psycopg
 from psycopg import conninfo
@@ -49,6 +50,7 @@ class DbUrl:
         get = self._fields.get
         return f"{get('user', '')}@{get('host', '')}:{get('port', '')}/{get('dbname', '')}"
 
+    @override
     def __repr__(self) -> str:
         return f"DbUrl({self.redacted()!r})"
 

@@ -15,6 +15,7 @@ import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
+from http import HTTPStatus
 from http.client import HTTPMessage
 from typing import IO, Protocol, override
 
@@ -164,9 +165,9 @@ def send(post: Callable[[], HttpResponse], *, sleep: Callable[[float], None], cl
     except (OSError, http.client.HTTPException) as e:
         return NeverSent(e) if _never_sent(e) else SentAndLost(e)
     match resp.status:
-        case 200:
+        case HTTPStatus.OK:
             return _read_200(resp.body)
-        case 429:
+        case HTTPStatus.TOO_MANY_REQUESTS:
             return RateLimited()
         case status:
             return ErrorStatus(status, resp.body)
@@ -178,7 +179,7 @@ def _post_until_not_limited(
     """The first response that is not a 429, or the last 429 once MAX_RETRIES retries have run out."""
     resp = post()
     for attempt in range(MAX_RETRIES):
-        if resp.status != 429:
+        if resp.status != HTTPStatus.TOO_MANY_REQUESTS:
             break
         sleep(backoff_seconds(resp.headers, attempt, clock()))
         resp = post()

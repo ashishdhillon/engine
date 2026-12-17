@@ -237,7 +237,8 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         parser.error(str(e))
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+# One return per exit code the operator can act on (EXIT_*), each after its own message.
+def main(argv: Sequence[str] | None = None) -> int:  # noqa: PLR0911
     args = _parse_args(argv)
     handler: Handler = args.handler
     try:

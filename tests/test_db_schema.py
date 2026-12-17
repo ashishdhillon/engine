@@ -95,7 +95,8 @@ def test_no_git_author_values_in_constraints(fresh_db: DbUnderTest, value: str) 
         "active-with-body",
     ],
 )
-def test_only_deleted_and_source_deleted_revisions_lack_a_body(
+# One argument per parametrize column, as pytest passes them.
+def test_only_deleted_and_source_deleted_revisions_lack_a_body(  # noqa: PLR0913, PLR0917
     fresh_db: DbUnderTest,
     status: str,
     hold_reason: str | None,

@@ -75,6 +75,11 @@ VIOLATIONS = {
     "sql-merge-into": ("adapters/bad.py", 'Q = "MERGE INTO principals p USING x ON true"\n', "adapters/bad.py:1"),
     "sql-in-f-string": ("app/bad.py", 'def q(t):\n    return f"DELETE FROM {t}"\n', "app/bad.py:2"),
     "execute-call-in-app": ("app/bad.py", "def run(conn):\n    conn.execute(q)\n", "app/bad.py:2"),
+    "driver-import-outside-type-checking": (
+        "infra/postgres/types.py",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    pass\nelse:\n    import psycopg\n",
+        "infra/postgres/types.py:5",
+    ),
     "unregistered-driver-module-in-infra": (
         "infra/postgres/rogue.py",
         "import psycopg\n",
@@ -151,6 +156,14 @@ ALLOWED = {
     "registered-module": ("infra/postgres/registered.py", 'import psycopg\nQ = "SELECT 1"\n'),
     "registered-module-from-allowed-caller": ("adapters/cli.py", "from dure_mem.infra.postgres import registered\n"),
     "allowed-constructor": ("adapters/mcp/auth.py", "P = CallerPrincipal(org_id='o')\n"),
+    "driver-imported-for-a-type-only": (
+        "infra/postgres/types.py",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import psycopg\ntype C = psycopg.Connection\n",
+    ),
+    "driver-imported-for-a-type-only-through-typing": (
+        "infra/postgres/types.py",
+        "import typing\nif typing.TYPE_CHECKING:\n    from psycopg import Connection\n",
+    ),
     "docstring-mentioning-sql": ("app/doc.py", '"""SELECT the rows the caller may see."""\n'),
     "english-text-starting-with-a-keyword": ("app/msg.py", 'M = "update the token and retry"\n'),
     "class-definition": ("domain/models.py", "class CallerPrincipal:\n    pass\n"),

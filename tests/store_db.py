@@ -9,17 +9,17 @@ Every org reuses the same team and principal ids, so a missing org condition sho
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from typing import Any
 
 import psycopg
-from psycopg_pool import ConnectionPool
 
 from dure_mem.config import PoolSettings
-from dure_mem.domain.models import CallerPrincipal, Role, ScopeRef
-from dure_mem.infra.postgres.pool import open_pool
+from dure_mem.domain.models import CallerPrincipal, ScopeRef
+from dure_mem.domain.tokens import Role
+from dure_mem.infra.postgres.connection_type import Connection
+from dure_mem.infra.postgres.pool import Pool, open_pool
 from dure_mem.infra.postgres.uow import PgStore
 from tests.db import DbUnderTest
 
@@ -104,30 +104,39 @@ def seed(migrator_url: str) -> dict[ScopeRef, int]:
         return revisions
 
 
-def current_release(conn: psycopg.Connection[Any], org: str) -> int:
-    row = conn.execute("SELECT current_release_id FROM release_pointers WHERE org_id = %s", (org,)).fetchone()
+def _int(value: object) -> int:
+    assert isinstance(value, int)
+    return value
+
+
+def _first_int(row: tuple[object, ...] | None) -> int:
     assert row is not None
-    return row[0]
+    return _int(row[0])
 
 
-def add_release(conn: psycopg.Connection[Any], org: str) -> int:
+def current_release(conn: Connection, org: str) -> int:
+    return _first_int(
+        conn.execute("SELECT current_release_id FROM release_pointers WHERE org_id = %s", (org,)).fetchone()
+    )
+
+
+def add_release(conn: Connection, org: str) -> int:
     """The org's next release: init when it has none, otherwise a hold release on top of the last one.
     The pointer is not moved."""
     last = conn.execute(
         "SELECT release_id, release_seq FROM releases WHERE org_id = %s ORDER BY release_seq DESC LIMIT 1", (org,)
     ).fetchone()
-    parent, seq, action = (None, 0, "init") if last is None else (last[0], last[1] + 1, "hold")
+    parent, seq, action = (None, 0, "init") if last is None else (_int(last[0]), _int(last[1]) + 1, "hold")
     row = conn.execute(
         "INSERT INTO releases (org_id, release_seq, parent_release_id, release_action, decided_by)"
         " VALUES (%s, %s, %s, %s, 'engine') RETURNING release_id",
         (org, seq, parent, action),
     ).fetchone()
-    assert row is not None
-    return row[0]
+    return _first_int(row)
 
 
 def add_revision(
-    conn: psycopg.Connection[Any],
+    conn: Connection,
     scope: ScopeRef,
     *,
     from_release: int,
@@ -141,12 +150,11 @@ def add_revision(
         " VALUES (nextval('knowledge_id_seq'), 1, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING revision_id",
         (scope.org_id, scope.scope_type, scope.owner_id, text, text, text.encode(), status, from_release, to_release),
     ).fetchone()
-    assert row is not None
-    return row[0]
+    return _first_int(row)
 
 
 @contextmanager
-def open_store(app_url: str, settings: PoolSettings = TEST_SETTINGS) -> Iterator[tuple[PgStore, ConnectionPool[Any]]]:
+def open_store(app_url: str, settings: PoolSettings = TEST_SETTINGS) -> Generator[tuple[PgStore, Pool]]:
     pool = open_pool(app_url, settings)
     try:
         yield PgStore(pool, transaction_timeout_s=settings.transaction_timeout_s), pool
@@ -168,7 +176,7 @@ def terminate_app_connections(migrator_url: str, dbname: str) -> None:
 
 
 @contextmanager
-def pointer_locked(migrator_url: str, org: str) -> Iterator[None]:
+def pointer_locked(migrator_url: str, org: str) -> Generator[None]:
     """Hold the org's release pointer row lock from another session."""
     with psycopg.connect(migrator_url) as conn:
         _ = conn.execute("SELECT 1 FROM release_pointers WHERE org_id = %s FOR UPDATE", (org,))

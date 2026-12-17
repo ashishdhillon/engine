@@ -19,7 +19,9 @@ def can_see_scope(caller: CallerPrincipal, scope: ScopeRef, *, admin_review: boo
     passed through untyped, raises TypeError rather than being read by truthiness.
     """
     if not isinstance(admin_review, bool):  # pyright: ignore[reportUnnecessaryIsInstance]
-        raise TypeError(f"admin_review must be a bool, got {type(admin_review).__name__}")
+        raise TypeError(  # pyright: ignore[reportUnreachable]
+            f"admin_review must be a bool, got {type(admin_review).__name__}"
+        )
     if scope.org_id != caller.org_id:
         return False
     if admin_review is True and caller.role == "admin":

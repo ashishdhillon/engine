@@ -4,7 +4,7 @@ commands."""
 
 from __future__ import annotations
 
-from typing import Any, get_args
+from typing import cast, get_args
 
 import pytest
 
@@ -13,9 +13,11 @@ from dure_mem.domain.models import (
     InternalCapability,
     InternalCapabilityKind,
     ScopeRef,
+    ScopeType,
 )
+from tests.untyped import untyped_caller
 
-VALID_CALLER: dict[str, Any] = {
+VALID_CALLER: dict[str, object] = {
     "org_id": "o1",
     "principal_id": "p1",
     "team_id": "t1",
@@ -25,13 +27,12 @@ VALID_CALLER: dict[str, Any] = {
 }
 
 
-def _caller_with(**changes: Any) -> CallerPrincipal:
-    fields: dict[str, Any] = {**VALID_CALLER, **changes}
-    return CallerPrincipal(**fields)
+def _caller_with(**changes: object) -> CallerPrincipal:
+    return untyped_caller(**{**VALID_CALLER, **changes})
 
 
 def test_valid_caller_principal_is_built() -> None:
-    caller = CallerPrincipal(**VALID_CALLER)
+    caller = untyped_caller(**VALID_CALLER)
 
     assert caller.principal_id == "p1"
 
@@ -105,7 +106,7 @@ def test_caller_principal_lists_every_problem() -> None:
     [("org", "*"), ("team", "t1"), ("personal", "p1")],
     ids=["org", "team", "personal"],
 )
-def test_valid_scope_ref_is_built(scope_type: Any, owner_id: str) -> None:
+def test_valid_scope_ref_is_built(scope_type: ScopeType, owner_id: str) -> None:
     scope = ScopeRef("o1", scope_type, owner_id)
 
     assert scope.owner_id == owner_id
@@ -137,10 +138,10 @@ SCOPE_CASES = [
     SCOPE_CASES,
     ids=[f"{scope_type}-{org_id!r}-{owner_id!r}" for org_id, scope_type, owner_id, _ in SCOPE_CASES],
 )
-def test_scope_ref_refuses_an_invalid_field(org_id: str, scope_type: Any, owner_id: str, problem: str) -> None:
+def test_scope_ref_refuses_an_invalid_field(org_id: str, scope_type: str, owner_id: str, problem: str) -> None:
     # A team scope is owned by a team id and a personal scope by a principal id, so each owner follows that rule.
     with pytest.raises(ValueError) as caught:
-        _ = ScopeRef(org_id, scope_type, owner_id)
+        _ = ScopeRef(org_id, cast(ScopeType, scope_type), owner_id)
 
     assert str(caught.value) == f"invalid scope: {problem}"
 
@@ -170,8 +171,8 @@ def test_internal_capability_kinds_match_the_design() -> None:
     ],
     ids=["unknown-kind", "empty-org", "padded-org", "unprintable-org", "empty-reason", "blank-reason"],
 )
-def test_internal_capability_refuses_an_invalid_field(kind: Any, org_id: str, reason: str, problem: str) -> None:
+def test_internal_capability_refuses_an_invalid_field(kind: str, org_id: str, reason: str, problem: str) -> None:
     with pytest.raises(ValueError) as caught:
-        _ = InternalCapability(kind, org_id, reason)
+        _ = InternalCapability(cast(InternalCapabilityKind, kind), org_id, reason)
 
     assert str(caught.value) == f"invalid internal capability: {problem}"

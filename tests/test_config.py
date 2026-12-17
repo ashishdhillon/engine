@@ -21,7 +21,7 @@ SPLIT = "postgresql://app:pa@ss@db.internal:5432/dure"
 
 
 def test_settings_refuse_an_empty_url() -> None:
-    with pytest.raises(ValueError, match="^DURE_DB_URL is not set$"):
+    with pytest.raises(ValueError, match=r"^DURE_DB_URL is not set$"):
         DbSettings(app=DbUrl(""))
 
 
@@ -31,12 +31,12 @@ def test_from_env_refuses_a_missing_url(monkeypatch: pytest.MonkeyPatch, value: 
         monkeypatch.delenv("DURE_DB_URL", raising=False)
     else:
         monkeypatch.setenv("DURE_DB_URL", value)
-    with pytest.raises(ValueError, match="^DURE_DB_URL is not set$"):
+    with pytest.raises(ValueError, match=r"^DURE_DB_URL is not set$"):
         DbSettings.from_env()
 
 
 def test_operator_settings_refuse_an_empty_url() -> None:
-    with pytest.raises(ValueError, match="^DURE_MIGRATOR_DB_URL is not set$"):
+    with pytest.raises(ValueError, match=r"^DURE_MIGRATOR_DB_URL is not set$"):
         OperatorSettings(migrator=DbUrl(""))
 
 
@@ -46,7 +46,7 @@ def test_operator_from_env_refuses_a_missing_url(monkeypatch: pytest.MonkeyPatch
         monkeypatch.delenv("DURE_MIGRATOR_DB_URL", raising=False)
     else:
         monkeypatch.setenv("DURE_MIGRATOR_DB_URL", value)
-    with pytest.raises(ValueError, match="^DURE_MIGRATOR_DB_URL is not set$"):
+    with pytest.raises(ValueError, match=r"^DURE_MIGRATOR_DB_URL is not set$"):
         OperatorSettings.from_env()
 
 

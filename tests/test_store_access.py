@@ -6,18 +6,19 @@ import math
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import cast
 
 import psycopg
 import pytest
 
 from dure_mem.config import PoolSettings
 from dure_mem.domain.access import can_see_scope
-from dure_mem.domain.models import InternalCapability, ScopeRef
+from dure_mem.domain.models import CallerPrincipal, InternalCapability, ScopeRef
+from dure_mem.domain.tokens import Role
 from dure_mem.errors import StoreAccessError, StoreError
 from dure_mem.infra.postgres.repos import PgKnowledge
 from dure_mem.infra.postgres.session import Session
-from dure_mem.infra.postgres.uow import PgStore
+from dure_mem.infra.postgres.uow import LocalSetting, PgStore
 from dure_mem.ports.store import StorePort
 from tests.store_db import (
     ONE_CONNECTION,
@@ -40,7 +41,7 @@ def test_pg_store_is_a_store_port(store: PgStore) -> None:
 
 def test_write_tx_rejects_a_missing_caller(seeded: Seeded) -> None:
     with open_store(seeded.db.app_url) as (store, _), pytest.raises(StoreAccessError):  # noqa: SIM117
-        with store.write_tx(cast(Any, None)):
+        with store.write_tx(cast(CallerPrincipal, cast(object, None))):
             pass
 
 
@@ -48,13 +49,13 @@ def test_read_tx_rejects_an_object_that_only_looks_like_a_caller(seeded: Seeded)
     lookalike = SimpleNamespace(**vars(caller()))
 
     with open_store(seeded.db.app_url) as (store, _), pytest.raises(StoreAccessError):  # noqa: SIM117
-        with store.read_tx(cast(Any, lookalike)):
+        with store.read_tx(cast(CallerPrincipal, cast(object, lookalike))):
             pass
 
 
 def test_a_refused_caller_takes_no_connection(seeded: Seeded) -> None:
     with open_store(seeded.db.app_url) as (store, pool):
-        with pytest.raises(StoreAccessError), store.read_tx(cast(Any, None)):
+        with pytest.raises(StoreAccessError), store.read_tx(cast(CallerPrincipal, cast(object, None))):
             pass
 
         assert pool.get_stats().get("requests_num", 0) == 0
@@ -62,7 +63,7 @@ def test_a_refused_caller_takes_no_connection(seeded: Seeded) -> None:
 
 @pytest.mark.parametrize("role", ["member", "reviewer"])
 @pytest.mark.parametrize("kind", ["read", "write"])
-def test_admin_review_is_refused_for_a_non_admin(store: PgStore, role: Any, kind: str) -> None:
+def test_admin_review_is_refused_for_a_non_admin(store: PgStore, role: Role, kind: str) -> None:
     who = with_role(caller(), role)
     tx = store.read_tx if kind == "read" else store.write_tx
 
@@ -75,14 +76,14 @@ def test_admin_review_is_refused_for_a_non_admin(store: PgStore, role: Any, kind
 )
 @pytest.mark.parametrize("kind", ["read", "write"])
 def test_admin_review_that_is_not_a_bool_is_refused_before_a_connection_is_taken(
-    seeded: Seeded, kind: str, admin_review: Any
+    seeded: Seeded, kind: str, admin_review: object
 ) -> None:
     # An admin, so a value read by truthiness would open the whole org.
     admin = with_role(caller(), "admin")
     with open_store(seeded.db.app_url) as (store, pool):
         tx = store.read_tx if kind == "read" else store.write_tx
-        with pytest.raises(StoreAccessError, match="^admin_review must be a bool, got "), tx(
-            admin, admin_review=admin_review
+        with pytest.raises(StoreAccessError, match=r"^admin_review must be a bool, got "), tx(
+            admin, admin_review=cast(bool, admin_review)
         ):
             pass
 
@@ -95,7 +96,12 @@ def test_scope_filter_opens_the_whole_org_only_for_admin_review_true(seeded: See
     with psycopg.connect(seeded.db.app_url) as conn:
         release = current_release(conn, "acme-org")
         session = Session(
-            conn, admin, admin_review=cast(Any, 1), writing=False, deadline=math.inf, clock=time.monotonic
+            conn,
+            admin,
+            admin_review=cast(bool, cast(object, 1)),
+            writing=False,
+            deadline=math.inf,
+            clock=time.monotonic,
         )
         seen = {r.scope for r in PgKnowledge(session).list_visible(release, limit=100)}
 
@@ -121,10 +127,12 @@ def test_write_tx_accepts_a_capability_for_the_caller_org(store: PgStore) -> Non
     [SimpleNamespace(kind="auto_confirm", org_id="acme-org", reason="test"), "auto_confirm"],
     ids=["look-alike", "string"],
 )
-def test_write_tx_refuses_an_internal_capability_that_is_not_one(seeded: Seeded, capability: Any) -> None:
+def test_write_tx_refuses_an_internal_capability_that_is_not_one(seeded: Seeded, capability: object) -> None:
     with open_store(seeded.db.app_url) as (store, pool):
         refused = "^the internal capability must be an InternalCapability$"
-        with pytest.raises(StoreAccessError, match=refused), store.write_tx(caller(), internal_capability=capability):
+        with pytest.raises(StoreAccessError, match=refused), store.write_tx(
+            caller(), internal_capability=cast(InternalCapability, capability)
+        ):
             pass
 
         assert pool.get_stats().get("requests_num", 0) == 0
@@ -291,5 +299,5 @@ def test_no_session_setting_holds_the_caller_identity_after_a_transaction(seeded
 
 
 def test_set_local_rejects_a_name_outside_the_allow_list(store: PgStore) -> None:
-    with pytest.raises(ValueError, match="dure.org_id"), store.read_tx(caller()) as uow:
-        _ = uow.set_local(cast(Any, "dure.org_id"), "acme-org")
+    with pytest.raises(ValueError, match=r"dure\.org_id"), store.read_tx(caller()) as uow:
+        _ = uow.set_local(cast(LocalSetting, cast(object, "dure.org_id")), "acme-org")

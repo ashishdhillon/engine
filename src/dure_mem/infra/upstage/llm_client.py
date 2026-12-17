@@ -121,7 +121,8 @@ class SolarLlm:
     Synchronous: an async caller runs it in a worker thread (for example `anyio.to_thread.run_sync`).
     """
 
-    def __init__(
+    # Everything after settings is a keyword-only collaborator that a test can replace.
+    def __init__(  # noqa: PLR0913
         self,
         settings: LlmSettings,
         *,

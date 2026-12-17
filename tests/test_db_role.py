@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
-from typing import Any, LiteralString
+from typing import LiteralString
 
 import psycopg
 import pytest
@@ -14,6 +14,7 @@ from psycopg import errors, sql
 from psycopg.abc import Query
 
 from dure_mem.errors import DbRoleError
+from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.migrate import apply_migrations
 from dure_mem.infra.postgres.role_check import verify_db_role
 from tests.db import SQL_DIR, DbUnderTest, api_token_insert, principal_insert, temporary_database, with_db
@@ -43,9 +44,9 @@ def role_name(fresh_db: DbUnderTest) -> Iterator[Callable[[], str]]:
             conn.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(role))
 
 
-def _public_tables(conn: psycopg.Connection[Any]) -> list[str]:
+def _public_tables(conn: Connection) -> list[str]:
     rows = conn.execute("SELECT tablename::text FROM pg_tables WHERE schemaname = 'public' ORDER BY 1").fetchall()
-    return [name for (name,) in rows]
+    return [str(name) for (name,) in rows]
 
 
 def test_001_applies_twice_to_an_empty_database(empty_db: DbUnderTest) -> None:

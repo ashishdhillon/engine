@@ -11,7 +11,7 @@ import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, NoReturn, override
+from typing import NoReturn, TypeGuard, override
 
 import anyio.to_thread
 from mcp.server.mcpserver import Context, MCPServer
@@ -78,11 +78,16 @@ REJECTIONS: Mapping[EntryRejection, tuple[ErrorCode, str]] = MappingProxyType(
 )
 
 
+def _is_http_request(value: object) -> TypeGuard[Request]:
+    # isinstance alone narrows to Request[Unknown]: the SDK types the request as Any, and Request is generic.
+    return isinstance(value, Request)
+
+
 def tool_caller(ctx: Context) -> CallerPrincipal:
     """The authenticated caller, as the bearer middleware resolved it. Tools take identity from here only, never
     from their arguments or from clientInfo. Raises when the call did not come through an HTTP request."""
     request = ctx.request_context.request
-    if not isinstance(request, Request):
+    if not _is_http_request(request):
         raise TypeError("tool called outside an HTTP request")
     return caller_of(request)
 
@@ -96,13 +101,13 @@ class DureMCPServer(MCPServer):
     @override
     def add_tool(
         self,
-        fn: Callable[..., Any],
+        fn: Callable[..., object],
         name: str | None = None,
         title: str | None = None,
         description: str | None = None,
         annotations: ToolAnnotations | None = None,
         icons: list[Icon] | None = None,
-        meta: dict[str, Any] | None = None,
+        meta: dict[str, object] | None = None,
         structured_output: bool | None = None,
     ) -> None:
         """The @tool() decorator registers through here, so a tool without an entry rule fails at registration
@@ -123,7 +128,7 @@ class DureMCPServer(MCPServer):
 
     @override
     async def call_tool(
-        self, name: str, arguments: dict[str, Any], context: Context[Any, Any] | None = None
+        self, name: str, arguments: dict[str, object], context: Context | None = None
     ) -> CallToolResult | InputRequiredResult:
         tool = next((t for t in await self.list_tools() if t.name == name), None)
         if tool is None:
@@ -151,7 +156,7 @@ class DureMCPServer(MCPServer):
             # Raised by the entry check itself (audit store down, no caller): keep its text on the server.
             raise UnexpectedToolError(f"Error executing tool {name}") from e
 
-    async def _check_entry(self, tool: Tool, arguments: Mapping[str, Any], context: Context[Any, Any] | None) -> None:
+    async def _check_entry(self, tool: Tool, arguments: Mapping[str, object], context: Context | None) -> None:
         if context is None:
             raise TypeError(f"tool {tool.name} called without a request context")  # no caller: fail closed
         caller = tool_caller(context)

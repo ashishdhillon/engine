@@ -4,11 +4,11 @@ the app role may not insert tokens or change principals."""
 from __future__ import annotations
 
 import secrets
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Any, LiteralString
+from typing import LiteralString, cast
 
 import psycopg
 from psycopg.pq import TransactionStatus
@@ -35,6 +35,7 @@ from dure_mem.domain.tokens import (
     grant_scopes,
     parse_scopes,
 )
+from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.ports.tokens import TokenRecord
 
 
@@ -67,7 +68,8 @@ class TokenListing:
     active: bool
 
     @classmethod
-    def from_row(
+    # One keyword per column of _TOKEN_COLUMNS: kwargs_row passes the row to it by column name.
+    def from_row(  # noqa: PLR0913
         cls,
         *,
         token_id: str,
@@ -102,8 +104,6 @@ class TokenListing:
         return cls(record, active)
 
 
-Conn = psycopg.Connection[Any]
-
 # The one definition of an active token: not revoked and not expired, by the database's clock.
 _ACTIVE = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())"
 _TOKEN_COLUMNS = (
@@ -118,7 +118,7 @@ class _OrgPrincipals:
 
     It neither opens a transaction nor takes a lock; OrgOperator runs it inside its own."""
 
-    conn: Conn
+    conn: Connection
     org_id: str
 
     def table(self) -> frozenset[PrincipalRecord]:
@@ -146,7 +146,8 @@ class _OrgPrincipals:
         ).fetchone()
         if row is None:
             raise NotRegisteredError(principal_id, self.org_id)
-        return row[0]
+        # The CHECK constraint on principals.role holds it to the Role values.
+        return cast(Role, row[0])
 
     def register(self, principals: Sequence[PrincipalRecord]) -> None:
         """Insert every principal in one statement, or raise AlreadyRegisteredError naming the ids that are
@@ -183,7 +184,7 @@ class _OrgTokens:
 
     It neither opens a transaction nor takes a lock; OrgOperator runs it inside its own."""
 
-    conn: Conn
+    conn: Connection
     org_id: str
 
     def issue(self, principal_id: str, kind: TokenKind, scopes: frozenset[Scope]) -> str:
@@ -232,7 +233,7 @@ class _OrgSetup:
 
     It neither opens a transaction nor takes a lock; OrgOperator runs it inside its own."""
 
-    conn: Conn
+    conn: Connection
     org_id: str
 
     def is_seeded(self) -> bool:
@@ -269,7 +270,7 @@ class OrgOperator:
     Inside a caller's transaction the command's transaction would only be a savepoint, and the caller's rollback
     could remove a token whose plaintext was already handed out."""
 
-    conn: Conn
+    conn: Connection
     org_id: str
 
     def __post_init__(self) -> None:
@@ -338,7 +339,7 @@ class OrgOperator:
         return _OrgSetup(self.conn, self.org_id)
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self) -> Generator[None]:
         self._check_connection()
         wait = LOCK_WAIT
         try:

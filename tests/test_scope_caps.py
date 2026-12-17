@@ -82,7 +82,7 @@ def test_an_empty_request_fails(kind: TokenKind, role: Role) -> None:
         ("human", "member", {R, DEC, RET}, {DEC, RET}),
         ("human", "reviewer", {R, DEC, DEL, WO}, {DEL, WO}),
         ("agent", "admin", {R, WO, ADM}, {ADM}),
-        ("human", "admin", {R, DEC, DEL, POL, ADM, WO}, set()),
+        ("human", "admin", {R, DEC, DEL, POL, ADM, WO}, set[Scope]()),
     ],
     ids=["member-over", "reviewer-over", "agent-over", "admin-within"],
 )

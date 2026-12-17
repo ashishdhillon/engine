@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import ast
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import cast
 
 import psycopg
 import pytest
@@ -28,6 +28,7 @@ from dure_mem.domain.principals import (
 )
 from dure_mem.domain.tokens import IssuedToken, Role
 from dure_mem.infra.postgres import operator_registry
+from dure_mem.infra.postgres.connection_type import Connection
 from tests.db import DbUnderTest
 
 # The first admin token's scopes: every scope except memory:write:org.
@@ -42,7 +43,7 @@ DEFAULT_ADMIN_SCOPES = {
     "memory:admin",
 }
 TABLES = ("principals", "api_tokens", "releases", "release_pointers", "scope_policies")
-NOTHING: dict[str, list[tuple[Any, ...]]] = {table: [] for table in TABLES}
+NOTHING: dict[str, list[tuple[object, ...]]] = {table: [] for table in TABLES}
 
 SEED = ("seed-org", "--org", "acme", "--admin", "ada", "--team", "core", "--member", "bob:core:member")
 SEED_TWO_ADMINS = ("seed-org", "--org", "acme", "--admin", "ada", "--team", "core", "--member", "bob:core:admin")
@@ -65,7 +66,7 @@ def printed_token(out: str) -> str:
 
 
 # psycopg types query text as LiteralString. These helpers take any str, so they hand the driver bytes.
-def query(db: DbUnderTest, sql: str, *params: object) -> list[tuple[Any, ...]]:
+def query(db: DbUnderTest, sql: str, *params: object) -> list[tuple[object, ...]]:
     with psycopg.connect(db.migrator_url) as conn:
         return conn.execute(sql.encode(), params).fetchall()
 
@@ -75,7 +76,7 @@ def execute(db: DbUnderTest, sql: str, *params: object) -> None:
         conn.execute(sql.encode(), params)
 
 
-def snapshot(db: DbUnderTest) -> dict[str, list[tuple[Any, ...]]]:
+def snapshot(db: DbUnderTest) -> dict[str, list[tuple[object, ...]]]:
     """Every row the operator commands write, sorted, so "nothing changed" compares contents, not counts."""
     return {table: query(db, f"SELECT * FROM {table} ORDER BY 1, 2") for table in TABLES}
 
@@ -91,22 +92,24 @@ def issue(capsys: pytest.CaptureFixture[str], principal: str, *scopes: str) -> s
 
 def issued_scopes(db: DbUnderTest, token: str) -> set[str]:
     [(scopes,)] = query(db, "SELECT scopes FROM api_tokens WHERE token_hash = %s", IssuedToken.digest_of(token))
-    return set(scopes)
+    assert isinstance(scopes, list)
+    return set(cast(list[str], scopes))
 
 
 def token_id_of(db: DbUnderTest, token: str) -> str:
     [(token_id,)] = query(db, "SELECT token_id FROM api_tokens WHERE token_hash = %s", IssuedToken.digest_of(token))
+    assert isinstance(token_id, str)
     return token_id
 
 
 @contextmanager
-def autocommit(db: DbUnderTest) -> Iterator[operator_registry.Conn]:
+def autocommit(db: DbUnderTest) -> Generator[Connection]:
     with psycopg.connect(db.migrator_url, autocommit=True) as conn:
         yield conn
 
 
 @contextmanager
-def org_lock_held(db: DbUnderTest, org_id: str) -> Iterator[operator_registry.Conn]:
+def org_lock_held(db: DbUnderTest, org_id: str) -> Generator[Connection]:
     """Hold the operator's per-org lock from another session until the block ends, then commit what that
     session wrote."""
     with psycopg.connect(db.migrator_url) as conn:
@@ -120,7 +123,7 @@ def short_lock_wait(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @contextmanager
-def bounded_autocommit(db: DbUnderTest) -> Iterator[operator_registry.Conn]:
+def bounded_autocommit(db: DbUnderTest) -> Generator[Connection]:
     """An autocommit connection whose statements are cancelled after five seconds, so a command that waits
     for the org lock without its own limit fails the test instead of hanging it."""
     with psycopg.connect(db.migrator_url, autocommit=True, options="-c statement_timeout=5s") as conn:
@@ -156,7 +159,7 @@ COMMANDS: dict[str, Callable[[operator_registry.OrgOperator], object]] = {
 # --- seed-org ---------------------------------------------------------------------------------------------
 
 
-def test_seed_org_creates_the_org_and_prints_the_admin_token_once(db: DbUnderTest, capsys) -> None:
+def test_seed_org_creates_the_org_and_prints_the_admin_token_once(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     code, out, _ = run(capsys, *SEED)
     assert code == 0
     token = printed_token(out)
@@ -176,17 +179,17 @@ def test_seed_org_creates_the_org_and_prints_the_admin_token_once(db: DbUnderTes
     assert (kind, principal) == ("human", "ada")
 
 
-def test_seed_org_gives_the_first_admin_the_eight_default_scopes(db: DbUnderTest, capsys) -> None:
+def test_seed_org_gives_the_first_admin_the_eight_default_scopes(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     _, out, _ = run(capsys, *SEED)
     assert issued_scopes(db, printed_token(out)) == DEFAULT_ADMIN_SCOPES
 
 
-def test_seed_org_records_seed_as_the_decider_of_the_init_release(db: DbUnderTest, capsys) -> None:
+def test_seed_org_records_seed_as_the_decider_of_the_init_release(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     assert query(db, "SELECT decided_by FROM releases WHERE org_id = 'acme'") == [("seed",)]
 
 
-def test_seed_org_records_seed_as_the_author_of_the_org_policy(db: DbUnderTest, capsys) -> None:
+def test_seed_org_records_seed_as_the_author_of_the_org_policy(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     assert query(db, "SELECT updated_by FROM scope_policies WHERE org_id = 'acme'") == [("seed",)]
 
@@ -204,7 +207,7 @@ def test_seed_org_records_seed_as_the_author_of_the_org_policy(db: DbUnderTest, 
     ids=["same-argv", "reordered", "admin-swapped"],
 )
 def test_seed_org_rerun_with_the_same_principals_issues_no_token(
-    db: DbUnderTest, capsys, first: tuple[str, ...], rerun: tuple[str, ...]
+    db: DbUnderTest, capsys: pytest.CaptureFixture[str], first: tuple[str, ...], rerun: tuple[str, ...]
 ) -> None:
     run(capsys, *first)
     before = snapshot(db)
@@ -228,7 +231,7 @@ def test_seed_org_rerun_with_the_same_principals_issues_no_token(
     ids=["admin-team-changed", "member-role-changed", "member-added", "member-removed", "admin-and-member-swapped"],
 )
 def test_seed_org_rerun_with_different_values_fails_and_changes_nothing(
-    db: DbUnderTest, capsys, first: tuple[str, ...], rerun: tuple[str, ...]
+    db: DbUnderTest, capsys: pytest.CaptureFixture[str], first: tuple[str, ...], rerun: tuple[str, ...]
 ) -> None:
     run(capsys, *first)
     before = snapshot(db)
@@ -242,7 +245,7 @@ def test_seed_org_rerun_with_different_values_fails_and_changes_nothing(
 @pytest.mark.parametrize(
     "member", ["ada:core:member", "bob:core:member"], ids=["admin-as-member", "member-twice"]
 )
-def test_seed_org_refuses_a_principal_listed_twice(db: DbUnderTest, capsys, member: str) -> None:
+def test_seed_org_refuses_a_principal_listed_twice(db: DbUnderTest, capsys: pytest.CaptureFixture[str], member: str) -> None:
     code, out, err = run(capsys, *SEED, "--member", member)
     assert code == 1
     assert "listed twice" in err
@@ -256,7 +259,7 @@ def test_seed_org_refuses_a_principal_listed_twice(db: DbUnderTest, capsys, memb
     ids=["same-table", "other-table"],
 )
 def test_seed_org_refuses_an_org_with_principals_but_no_init_release(
-    db: DbUnderTest, capsys, principals: list[tuple[str, str, str]]
+    db: DbUnderTest, capsys: pytest.CaptureFixture[str], principals: list[tuple[str, str, str]]
 ) -> None:
     for principal_id, team_id, role in principals:
         execute(
@@ -358,7 +361,7 @@ def test_org_seed_principals_are_read_only() -> None:
         principals[0] = PrincipalRecord("eve", "core", "admin")  # pyright: ignore[reportIndexIssue]  # the write is the point
 
 
-def test_seed_org_failing_midway_writes_nothing(db: DbUnderTest, capsys) -> None:
+def test_seed_org_failing_midway_writes_nothing(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     # The org policy row already exists, so the seed fails on its fourth insert, after the principals and the
     # release are written.
     execute(
@@ -374,7 +377,7 @@ def test_seed_org_failing_midway_writes_nothing(db: DbUnderTest, capsys) -> None
 # --- token issue / list / revoke --------------------------------------------------------------------------
 
 
-def test_agent_token_never_gets_decision_scopes(db: DbUnderTest, capsys) -> None:
+def test_agent_token_never_gets_decision_scopes(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     code, out, _ = run(capsys, "token", "issue", "--org", "acme", "--principal", "ada", "--kind", "agent")
     assert code == 0
@@ -382,7 +385,7 @@ def test_agent_token_never_gets_decision_scopes(db: DbUnderTest, capsys) -> None
 
 
 @pytest.mark.parametrize("scope", ["memory:decide", "memory:retract", "memory:delete", "memory:policy", "memory:admin"])
-def test_agent_token_request_for_a_decision_scope_fails(db: DbUnderTest, capsys, scope: str) -> None:
+def test_agent_token_request_for_a_decision_scope_fails(db: DbUnderTest, capsys: pytest.CaptureFixture[str], scope: str) -> None:
     run(capsys, *SEED)
     before = snapshot(db)
     code, _, err = run(
@@ -393,7 +396,7 @@ def test_agent_token_request_for_a_decision_scope_fails(db: DbUnderTest, capsys,
     assert snapshot(db) == before
 
 
-def test_write_org_only_when_asked_for_explicitly(db: DbUnderTest, capsys) -> None:
+def test_write_org_only_when_asked_for_explicitly(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     default = issue(capsys, "ada")
     explicit = issue(capsys, "ada", "memory:write:org", "memory:read")
@@ -402,7 +405,7 @@ def test_write_org_only_when_asked_for_explicitly(db: DbUnderTest, capsys) -> No
 
 
 def test_unknown_scopes_are_a_usage_error_before_any_connection(
-    capsys, monkeypatch: pytest.MonkeyPatch
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # No database URL at all: the scopes must be refused before the command looks for one.
     monkeypatch.delenv(MIGRATOR_URL_ENV, raising=False)
@@ -425,7 +428,7 @@ def insert_token(db: DbUnderTest, token_id: str, scopes: list[str]) -> None:
     )
 
 
-def test_token_list_prints_scopes_sorted_whatever_the_stored_order(db: DbUnderTest, capsys) -> None:
+def test_token_list_prints_scopes_sorted_whatever_the_stored_order(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     insert_token(db, "tok_unsorted", ["memory:write:team", "memory:read", "memory:decide"])
     code, out, _ = run(capsys, "token", "list", "--org", "acme")
@@ -434,7 +437,7 @@ def test_token_list_prints_scopes_sorted_whatever_the_stored_order(db: DbUnderTe
     assert line.split("\t")[3] == "memory:decide,memory:read,memory:write:team"
 
 
-def test_token_list_refuses_a_stored_unknown_scope_and_names_the_token(db: DbUnderTest, capsys) -> None:
+def test_token_list_refuses_a_stored_unknown_scope_and_names_the_token(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     insert_token(db, "tok_unknown", ["memory:read", "memory:everything"])
     code, out, err = run(capsys, "token", "list", "--org", "acme")
@@ -443,7 +446,7 @@ def test_token_list_refuses_a_stored_unknown_scope_and_names_the_token(db: DbUnd
     assert out == ""
 
 
-def test_a_token_with_a_stored_unknown_scope_can_be_revoked_by_its_id(db: DbUnderTest, capsys) -> None:
+def test_a_token_with_a_stored_unknown_scope_can_be_revoked_by_its_id(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     insert_token(db, "tok_unknown", ["memory:everything"])
     code, _, err = run(capsys, "token", "revoke", "--org", "acme", "--token-id", "tok_unknown")
@@ -451,7 +454,7 @@ def test_a_token_with_a_stored_unknown_scope_can_be_revoked_by_its_id(db: DbUnde
     assert query(db, "SELECT revoked_at IS NOT NULL FROM api_tokens WHERE token_id = 'tok_unknown'") == [(True,)]
 
 
-def test_seed_org_rerun_refuses_a_stored_principal_that_breaks_the_id_rules(db: DbUnderTest, capsys) -> None:
+def test_seed_org_rerun_refuses_a_stored_principal_that_breaks_the_id_rules(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     execute(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'seed', 'core', 'member')")
     before = snapshot(db)
@@ -462,7 +465,7 @@ def test_seed_org_rerun_refuses_a_stored_principal_that_breaks_the_id_rules(db: 
     assert snapshot(db) == before
 
 
-def test_issue_rejects_unregistered_principals(db: DbUnderTest, capsys) -> None:
+def test_issue_rejects_unregistered_principals(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     before = snapshot(db)
     code, _, err = run(capsys, "token", "issue", "--org", "acme", "--principal", "ghost", "--kind", "human")
@@ -471,7 +474,7 @@ def test_issue_rejects_unregistered_principals(db: DbUnderTest, capsys) -> None:
     assert snapshot(db) == before
 
 
-def test_member_token_gets_the_member_cap(db: DbUnderTest, capsys) -> None:
+def test_member_token_gets_the_member_cap(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     token = issue(capsys, "bob")
     assert issued_scopes(db, token) == {"memory:read", "memory:write:personal", "memory:write:team"}
@@ -484,14 +487,14 @@ def test_member_token_gets_the_member_cap(db: DbUnderTest, capsys) -> None:
     assert snapshot(db) == before
 
 
-def test_tokens_record_the_database_role_that_issued_them(db: DbUnderTest, capsys) -> None:
+def test_tokens_record_the_database_role_that_issued_them(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     issue(capsys, "bob")
     [(role,)] = query(db, "SELECT current_user")
     assert query(db, "SELECT DISTINCT created_by FROM api_tokens") == [(role,)]
 
 
-def test_token_list_shows_no_secret(db: DbUnderTest, capsys) -> None:
+def test_token_list_shows_no_secret(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     _, out, _ = run(capsys, *SEED)
     token = printed_token(out)
     code, listing, _ = run(capsys, "token", "list", "--org", "acme")
@@ -501,7 +504,7 @@ def test_token_list_shows_no_secret(db: DbUnderTest, capsys) -> None:
     assert IssuedToken.digest_of(token).hex() not in listing
 
 
-def test_token_list_shows_each_state(db: DbUnderTest, capsys) -> None:
+def test_token_list_shows_each_state(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     active = token_id_of(db, issue(capsys, "bob"))
     expired = token_id_of(db, issue(capsys, "bob"))
@@ -513,7 +516,7 @@ def test_token_list_shows_each_state(db: DbUnderTest, capsys) -> None:
     assert states == {active: "active", expired: "expired", revoked: "revoked"}
 
 
-def test_token_list_prints_dates_as_iso_or_a_dash(db: DbUnderTest, capsys) -> None:
+def test_token_list_prints_dates_as_iso_or_a_dash(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     _, out, _ = run(capsys, "token", "list", "--org", "acme")
     [line] = out.splitlines()
@@ -523,7 +526,7 @@ def test_token_list_prints_dates_as_iso_or_a_dash(db: DbUnderTest, capsys) -> No
     assert datetime.fromisoformat(created.removeprefix("created=")).tzinfo is not None
 
 
-def test_token_list_for_an_unknown_org_is_refused(db: DbUnderTest, capsys) -> None:
+def test_token_list_for_an_unknown_org_is_refused(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     code, out, err = run(capsys, "token", "list", "--org", "ghost")
     assert code == 1
@@ -531,7 +534,7 @@ def test_token_list_for_an_unknown_org_is_refused(db: DbUnderTest, capsys) -> No
     assert out == ""
 
 
-def test_token_revoke_sets_revoked_at(db: DbUnderTest, capsys) -> None:
+def test_token_revoke_sets_revoked_at(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     _, out, _ = run(capsys, *SEED)
     token_id = token_id_of(db, printed_token(out))
     code, out, _ = run(capsys, "token", "revoke", "--org", "acme", "--token-id", token_id)
@@ -540,7 +543,7 @@ def test_token_revoke_sets_revoked_at(db: DbUnderTest, capsys) -> None:
     assert query(db, "SELECT revoked_at IS NOT NULL FROM api_tokens WHERE token_id = %s", token_id) == [(True,)]
 
 
-def test_token_revoke_refuses_a_token_already_revoked(db: DbUnderTest, capsys) -> None:
+def test_token_revoke_refuses_a_token_already_revoked(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     _, out, _ = run(capsys, *SEED)
     token_id = token_id_of(db, printed_token(out))
     run(capsys, "token", "revoke", "--org", "acme", "--token-id", token_id)
@@ -551,7 +554,7 @@ def test_token_revoke_refuses_a_token_already_revoked(db: DbUnderTest, capsys) -
     assert snapshot(db) == before
 
 
-def test_token_list_filters_by_principal(db: DbUnderTest, capsys) -> None:
+def test_token_list_filters_by_principal(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     issue(capsys, "bob")
     code, out, _ = run(capsys, "token", "list", "--org", "acme", "--principal", "bob")
@@ -559,14 +562,14 @@ def test_token_list_filters_by_principal(db: DbUnderTest, capsys) -> None:
     assert [line.split("\t")[1] for line in out.splitlines()] == ["bob"]
 
 
-def test_list_tokens_reads_scopes_as_a_frozenset(db: DbUnderTest, capsys) -> None:
+def test_list_tokens_reads_scopes_as_a_frozenset(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     with autocommit(db) as conn:
         [token] = operator_registry.OrgOperator(conn, "acme").list_tokens()
     assert token.record.scopes == frozenset(DEFAULT_ADMIN_SCOPES)
 
 
-def test_token_revoke_does_not_reach_another_org(db: DbUnderTest, capsys) -> None:
+def test_token_revoke_does_not_reach_another_org(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     _, out, _ = run(capsys, *SEED)
     token_id = token_id_of(db, printed_token(out))
     run(capsys, "seed-org", "--org", "globex", "--admin", "gil", "--team", "ops")
@@ -579,7 +582,7 @@ def test_token_revoke_does_not_reach_another_org(db: DbUnderTest, capsys) -> Non
 # --- principal set-role -----------------------------------------------------------------------------------
 
 
-def test_principal_set_role(db: DbUnderTest, capsys) -> None:
+def test_principal_set_role(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     code, out, _ = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "reviewer")
     assert code == 0
@@ -587,7 +590,7 @@ def test_principal_set_role(db: DbUnderTest, capsys) -> None:
     assert query(db, "SELECT role FROM principals WHERE principal_id = 'bob'") == [("reviewer",)]
 
 
-def test_set_role_rejects_unregistered_principals(db: DbUnderTest, capsys) -> None:
+def test_set_role_rejects_unregistered_principals(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     code, _, err = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "ghost", "--role", "admin")
     assert code == 1
@@ -605,7 +608,7 @@ NAMING_COMMANDS = {
 @pytest.mark.parametrize("command", list(NAMING_COMMANDS))
 @pytest.mark.parametrize("principal_id", ["engine", "Seed", "a:b"], ids=["reserved", "reserved-capitalised", "colon"])
 def test_commands_that_name_a_principal_reach_a_stored_id_the_rules_now_refuse(
-    db: DbUnderTest, capsys, principal_id: str, command: str
+    db: DbUnderTest, capsys: pytest.CaptureFixture[str], principal_id: str, command: str
 ) -> None:
     # Written outside the commands, as a principal stored before the id rules would be.
     run(capsys, *SEED)
@@ -616,7 +619,7 @@ def test_commands_that_name_a_principal_reach_a_stored_id_the_rules_now_refuse(
     assert out.splitlines()[:1] == ([first_line.format(id=principal_id)] if first_line else [])
 
 
-def test_set_role_refuses_to_demote_the_last_admin(db: DbUnderTest, capsys) -> None:
+def test_set_role_refuses_to_demote_the_last_admin(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     code, _, err = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "ada", "--role", "reviewer")
     assert code == 1
@@ -624,14 +627,14 @@ def test_set_role_refuses_to_demote_the_last_admin(db: DbUnderTest, capsys) -> N
     assert query(db, "SELECT role FROM principals WHERE principal_id = 'ada'") == [("admin",)]
 
 
-def test_set_role_keeps_the_last_admin_an_admin(db: DbUnderTest, capsys) -> None:
+def test_set_role_keeps_the_last_admin_an_admin(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     code, out, _ = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "ada", "--role", "admin")
     assert code == 0
     assert out == "ada is now admin\n"
 
 
-def test_set_role_demotes_an_admin_while_another_admin_remains(db: DbUnderTest, capsys) -> None:
+def test_set_role_demotes_an_admin_while_another_admin_remains(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED_TWO_ADMINS)
     code, _, _ = run(capsys, "principal", "set-role", "--org", "acme", "--principal", "ada", "--role", "member")
     assert code == 0
@@ -646,7 +649,7 @@ REPEATABLE_READ = {
 
 
 @pytest.mark.parametrize("how", list(REPEATABLE_READ))
-def test_last_admin_guard_sees_a_demotion_committed_while_it_waited(db: DbUnderTest, capsys, how: str) -> None:
+def test_last_admin_guard_sees_a_demotion_committed_while_it_waited(db: DbUnderTest, capsys: pytest.CaptureFixture[str], how: str) -> None:
     # Under REPEATABLE READ the demotion's snapshot would be taken by the lock statement, before it waits, and
     # would still show the other admin after that admin was demoted.
     run(capsys, *SEED_TWO_ADMINS)
@@ -664,7 +667,7 @@ def test_last_admin_guard_sees_a_demotion_committed_while_it_waited(db: DbUnderT
     assert query(db, "SELECT principal_id FROM principals WHERE org_id = 'acme' AND role = 'admin'") == [("ada",)]
 
 
-def test_set_role_lists_the_active_tokens_over_the_new_cap(db: DbUnderTest, capsys) -> None:
+def test_set_role_lists_the_active_tokens_over_the_new_cap(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     run(capsys, "principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "reviewer")
     over = token_id_of(db, issue(capsys, "bob"))
@@ -688,7 +691,7 @@ def test_set_role_lists_the_active_tokens_over_the_new_cap(db: DbUnderTest, caps
 ADD_CAROL = ("principal", "add", "--org", "acme", "--principal", "carol", "--team", "web", "--role", "reviewer")
 
 
-def test_principal_add_registers_a_principal_without_a_token(db: DbUnderTest, capsys) -> None:
+def test_principal_add_registers_a_principal_without_a_token(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     tokens = query(db, "SELECT * FROM api_tokens ORDER BY token_id")
     code, out, _ = run(capsys, *ADD_CAROL)
@@ -705,7 +708,7 @@ def test_principal_add_registers_a_principal_without_a_token(db: DbUnderTest, ca
     assert query(db, "SELECT * FROM api_tokens ORDER BY token_id") == tokens
 
 
-def test_added_principal_gets_tokens_within_its_role_cap(db: DbUnderTest, capsys) -> None:
+def test_added_principal_gets_tokens_within_its_role_cap(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     run(capsys, *ADD_CAROL)
     token = issue(capsys, "carol")
@@ -718,7 +721,7 @@ def test_added_principal_gets_tokens_within_its_role_cap(db: DbUnderTest, capsys
     }
 
 
-def test_principal_add_refuses_an_unknown_org(db: DbUnderTest, capsys) -> None:
+def test_principal_add_refuses_an_unknown_org(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     code, out, err = run(capsys, *ADD_CAROL)
     assert code == 1
     assert err == "dure: org acme does not exist\n"
@@ -726,7 +729,7 @@ def test_principal_add_refuses_an_unknown_org(db: DbUnderTest, capsys) -> None:
     assert snapshot(db) == NOTHING
 
 
-def test_principal_add_refuses_a_registered_principal(db: DbUnderTest, capsys) -> None:
+def test_principal_add_refuses_a_registered_principal(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     before = snapshot(db)
     code, out, err = run(
@@ -738,7 +741,7 @@ def test_principal_add_refuses_a_registered_principal(db: DbUnderTest, capsys) -
     assert snapshot(db) == before
 
 
-def test_principal_add_counts_an_org_without_its_init_release_as_unknown(db: DbUnderTest, capsys) -> None:
+def test_principal_add_counts_an_org_without_its_init_release_as_unknown(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     # The principal is already in the table, so only the org check, run first, can give this answer.
     execute(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'bob', 'core', 'admin')")
     before = snapshot(db)
@@ -750,7 +753,7 @@ def test_principal_add_counts_an_org_without_its_init_release_as_unknown(db: DbU
     assert snapshot(db) == before
 
 
-def test_principal_add_can_add_an_admin_who_lets_the_first_admin_step_down(db: DbUnderTest, capsys) -> None:
+def test_principal_add_can_add_an_admin_who_lets_the_first_admin_step_down(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     code, _, _ = run(
         capsys, "principal", "add", "--org", "acme", "--principal", "carol", "--team", "core", "--role", "admin"
@@ -821,7 +824,7 @@ def test_the_operator_and_its_callers_refuse_an_org_id_with_one_message(
     assert snapshot(db) == NOTHING
 
 
-def test_principal_add_help_says_how_it_relates_to_seed_org_and_set_role(capsys) -> None:
+def test_principal_add_help_says_how_it_relates_to_seed_org_and_set_role(capsys: pytest.CaptureFixture[str]) -> None:
     with pytest.raises(SystemExit) as exited:
         main(["principal", "add", "--help"])
     assert exited.value.code == 0
@@ -898,7 +901,7 @@ UNUSABLE_ARGUMENTS = {
 
 
 @pytest.mark.parametrize("argv", list(UNUSABLE_ARGUMENTS.values()), ids=list(UNUSABLE_ARGUMENTS))
-def test_unusable_arguments_are_usage_errors(db: DbUnderTest, capsys, argv: tuple[str, ...]) -> None:
+def test_unusable_arguments_are_usage_errors(db: DbUnderTest, capsys: pytest.CaptureFixture[str], argv: tuple[str, ...]) -> None:
     with pytest.raises(SystemExit) as exited:
         main(list(argv))
     assert exited.value.code == 2
@@ -908,7 +911,7 @@ def test_unusable_arguments_are_usage_errors(db: DbUnderTest, capsys, argv: tupl
 
 @pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
 def test_commands_need_the_migrator_url(
-    fresh_db: DbUnderTest, capsys, monkeypatch: pytest.MonkeyPatch, value: str | None
+    fresh_db: DbUnderTest, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, value: str | None
 ) -> None:
     if value is None:
         monkeypatch.delenv(MIGRATOR_URL_ENV, raising=False)
@@ -934,7 +937,7 @@ def test_commands_need_the_migrator_url(
     ids=["seed-org", "token-issue", "token-list", "token-revoke", "set-role", "principal-add"],
 )
 def test_app_role_credentials_cannot_run_operator_commands(
-    fresh_db: DbUnderTest, capsys, monkeypatch: pytest.MonkeyPatch, argv: tuple[str, ...]
+    fresh_db: DbUnderTest, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, argv: tuple[str, ...]
 ) -> None:
     monkeypatch.setenv(MIGRATOR_URL_ENV, fresh_db.migrator_url)
     run(capsys, *SEED)
@@ -947,7 +950,9 @@ def test_app_role_credentials_cannot_run_operator_commands(
     assert snapshot(fresh_db) == before
 
 
-def test_wrong_password_fails_without_leaking_it(fresh_db: DbUnderTest, capsys, monkeypatch) -> None:
+def test_wrong_password_fails_without_leaking_it(
+    fresh_db: DbUnderTest, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     secret = "not-the-password-9q8w7e"
     monkeypatch.setenv(MIGRATOR_URL_ENV, conninfo.make_conninfo(fresh_db.migrator_url, password=secret))
     code, out, err = run(capsys, *SEED)
@@ -955,7 +960,7 @@ def test_wrong_password_fails_without_leaking_it(fresh_db: DbUnderTest, capsys, 
     assert secret not in out + err
 
 
-def test_unexpected_database_error_prints_one_line_without_the_driver_detail(db: DbUnderTest, capsys) -> None:
+def test_unexpected_database_error_prints_one_line_without_the_driver_detail(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     # The duplicate policy row makes the seed fail with a unique violation, whose driver text has a DETAIL line
     # that quotes the key values.
     execute(
@@ -967,7 +972,7 @@ def test_unexpected_database_error_prints_one_line_without_the_driver_detail(db:
     )
 
 
-def test_unexpected_database_error_exits_3_without_a_traceback(db: DbUnderTest, capsys) -> None:
+def test_unexpected_database_error_exits_3_without_a_traceback(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     execute(db, "ALTER TABLE api_tokens RENAME TO api_tokens_moved")
     code, out, err = run(capsys, "token", "list", "--org", "acme")
@@ -979,7 +984,7 @@ def test_unexpected_database_error_exits_3_without_a_traceback(db: DbUnderTest, 
 
 @pytest.mark.parametrize("name", list(COMMANDS))
 @pytest.mark.usefixtures("short_lock_wait")
-def test_commands_give_up_when_the_org_lock_stays_held(db: DbUnderTest, capsys, name: str) -> None:
+def test_commands_give_up_when_the_org_lock_stays_held(db: DbUnderTest, capsys: pytest.CaptureFixture[str], name: str) -> None:
     run(capsys, *SEED)
     before = snapshot(db)
     with (
@@ -992,7 +997,7 @@ def test_commands_give_up_when_the_org_lock_stays_held(db: DbUnderTest, capsys, 
 
 
 @pytest.mark.usefixtures("short_lock_wait")
-def test_a_held_lock_on_one_org_does_not_hold_up_another(db: DbUnderTest, capsys) -> None:
+def test_a_held_lock_on_one_org_does_not_hold_up_another(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     with org_lock_held(db, "other"), bounded_autocommit(db) as conn:
         tokens = operator_registry.OrgOperator(conn, "acme").list_tokens()
@@ -1000,7 +1005,7 @@ def test_a_held_lock_on_one_org_does_not_hold_up_another(db: DbUnderTest, capsys
 
 
 @pytest.mark.usefixtures("short_lock_wait")
-def test_cli_exits_4_when_the_org_lock_stays_held(db: DbUnderTest, capsys, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_exits_4_when_the_org_lock_stays_held(db: DbUnderTest, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
     run(capsys, *SEED)
     # Cancelled after five seconds, so a command without its own limit fails the test instead of hanging it.
     monkeypatch.setenv(MIGRATOR_URL_ENV, conninfo.make_conninfo(db.migrator_url, options="-c statement_timeout=5s"))
@@ -1016,7 +1021,7 @@ def test_cli_exits_4_when_the_org_lock_stays_held(db: DbUnderTest, capsys, monke
 
 @pytest.mark.usefixtures("short_lock_wait")
 def test_cli_exits_4_when_a_row_the_command_writes_stays_locked(
-    db: DbUnderTest, capsys, monkeypatch: pytest.MonkeyPatch
+    db: DbUnderTest, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # The org lock is free; the app role holds the token's row while it records a use, as the server does.
     _, out, _ = run(capsys, *SEED)
@@ -1033,13 +1038,13 @@ def test_cli_exits_4_when_a_row_the_command_writes_stays_locked(
     assert snapshot(db) == before
 
 
-def test_operator_refuses_a_connection_without_autocommit(db: DbUnderTest, capsys) -> None:
+def test_operator_refuses_a_connection_without_autocommit(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     run(capsys, *SEED)
     with psycopg.connect(db.migrator_url) as conn, pytest.raises(ValueError, match="autocommit"):
         operator_registry.OrgOperator(conn, "acme").list_tokens()
 
 
-def test_operator_refuses_a_transaction_opened_after_it_was_built(db: DbUnderTest, capsys) -> None:
+def test_operator_refuses_a_transaction_opened_after_it_was_built(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     # Inside the caller's transaction the command's own would be a savepoint, and the caller's rollback would
     # remove a token whose plaintext was already handed out.
     run(capsys, *SEED)

@@ -4,6 +4,8 @@ Rules, applied to every module under src/dure_mem:
 - A module may import a database driver, hold SQL text or call .execute/.executemany only when it is on the
   store's access path (ACCESS_PATH, the modules that run queries in a unit of work bound to a CallerPrincipal)
   or a registry row allows it raw SQL.
+  A driver imported in the body of `if TYPE_CHECKING:` does not count: that import never runs, so the module
+  can name the driver's types but cannot reach the database through it.
 - A registered module may be imported only by the callers its row lists.
 - CallerPrincipal and InternalCapability may be called, imported under another name, bound to another name or
   subclassed only in a module whose row allows constructing them.
@@ -56,6 +58,9 @@ _SQL_TEXT = re.compile(
 Allowance = Literal["raw_sql", "construct:CallerPrincipal", "construct:InternalCapability"]
 
 
+_NONE: frozenset[int] = frozenset()
+
+
 @dataclass(frozen=True)
 class Entry:
     """One reviewed exception. path and allowed_callers are relative to src/dure_mem. tests, relative to the
@@ -86,12 +91,14 @@ def _module_of(rel: str) -> str:
     return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
 
 
-def _imports(source: _Source) -> Iterator[tuple[int, list[str]]]:
-    """Each import statement with the module names it can bind, so that `from pkg import mod` names both
-    pkg and pkg.mod."""
+def _imports(source: _Source, skip: frozenset[int] = _NONE) -> Iterator[tuple[int, list[str]]]:
+    """Each import statement, except those whose id is in skip, with the module names it can bind, so that
+    `from pkg import mod` names both pkg and pkg.mod."""
     is_package = source.rel.endswith("__init__.py")
     package = source.module if is_package else source.module.rpartition(".")[0]
     for node in ast.walk(source.tree):
+        if id(node) in skip:
+            continue
         if isinstance(node, ast.Import):
             yield node.lineno, [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
@@ -111,8 +118,24 @@ def _docstring_ids(tree: ast.Module) -> set[int]:
     }
 
 
+def _type_checking_imports(tree: ast.Module) -> frozenset[int]:
+    """The import statements in the body of an `if TYPE_CHECKING:` block. They never run, so a driver named
+    there is used for a type only and cannot reach the database."""
+    return frozenset(
+        id(child)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.If)
+        and isinstance(node.test, ast.Name | ast.Attribute)
+        and (node.test.id if isinstance(node.test, ast.Name) else node.test.attr) == "TYPE_CHECKING"
+        for stmt in node.body
+        for child in ast.walk(stmt)
+        if isinstance(child, ast.Import | ast.ImportFrom)
+    )
+
+
 def _sql_uses(source: _Source) -> Iterator[tuple[int, str]]:
-    for line, names in _imports(source):
+    type_only = _type_checking_imports(source.tree)
+    for line, names in _imports(source, skip=type_only):
         drivers = sorted({name.split(".")[0] for name in names} & DRIVERS)
         if drivers:
             yield line, f"imports the database driver {drivers[0]}"

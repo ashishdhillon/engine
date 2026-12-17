@@ -6,7 +6,7 @@ Only /healthz is public.
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -28,7 +28,7 @@ def create_app(verifier: TokenVerifier, mcp: DureMCPServer, settings: ServerSett
     )
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(_app: FastAPI) -> AsyncGenerator[None]:
         async with mcp.session_manager.run():
             yield
 
@@ -36,7 +36,7 @@ def create_app(verifier: TokenVerifier, mcp: DureMCPServer, settings: ServerSett
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
     @app.get("/healthz")
-    def healthz() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+    def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
     # Take the MCP route itself rather than mounting the MCP app: a root mount would shadow REST routes added

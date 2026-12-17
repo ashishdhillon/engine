@@ -75,7 +75,7 @@ def test_settings_repr_and_redacted_url_hide_the_password() -> None:
 def test_connect_refuses_a_url_split_inside_the_password() -> None:
     url = "postgresql://app:pa@ss@db.invalid:5432/dure"
     # libpq reads the host as ss@db.invalid and its own message names it; checking that first keeps the case real.
-    with pytest.raises(psycopg.OperationalError, match="ss@db.invalid"):
+    with pytest.raises(psycopg.OperationalError, match=r"ss@db\.invalid"):
         psycopg.connect(url, connect_timeout=1)
     with pytest.raises(DbConnectError) as caught:
         connect(url)

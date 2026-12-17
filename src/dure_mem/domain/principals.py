@@ -32,7 +32,8 @@ class NameRule:
         if (problem := self.problem(text)) is not None:
             raise ValueError(problem)
 
-    def problem(self, text: object) -> str | None:
+    # One early return per rule, checked in order, so the message names the first rule broken.
+    def problem(self, text: object) -> str | None:  # noqa: PLR0911
         """The first problem with text, or None. For a value object that reports all its fields' problems at
         once; text that is not a string at all is a problem too."""
         if not isinstance(text, str):

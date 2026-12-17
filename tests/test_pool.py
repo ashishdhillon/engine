@@ -6,7 +6,8 @@ import logging
 import math
 import time
 import traceback
-from typing import Any
+from collections.abc import Callable
+from dataclasses import replace
 
 import psycopg
 import pytest
@@ -78,9 +79,9 @@ def test_pool_settings_defaults() -> None:
         "zero-transaction",
     ],
 )
-def test_pool_settings_reject_a_bad_value(field: str, overrides: dict[str, Any]) -> None:
+def test_pool_settings_reject_a_bad_value(field: str, overrides: dict[str, float]) -> None:
     with pytest.raises(ValueError, match=field):
-        _ = PoolSettings(**overrides)
+        _ = replace(PoolSettings(), **overrides)
 
 
 @pytest.mark.parametrize(
@@ -94,8 +95,8 @@ def test_pool_settings_reject_a_bad_value(field: str, overrides: dict[str, Any])
     ],
     ids=["lock-1ms", "statement-int-max-ms", "statement-1ms-above-lock", "idle-1ms", "idle-int-max-ms"],
 )
-def test_pool_settings_accept_the_server_timeouts_at_their_limits(overrides: dict[str, Any]) -> None:
-    settings = PoolSettings(**overrides)
+def test_pool_settings_accept_the_server_timeouts_at_their_limits(overrides: dict[str, float]) -> None:
+    settings = replace(PoolSettings(), **overrides)
 
     assert {name: getattr(settings, name) for name in overrides} == overrides
 
@@ -156,15 +157,22 @@ def test_a_password_that_is_not_utf8_is_refused_without_echoing_it() -> None:
     assert [text for text in shown if SECRET in text] == []
 
 
+def _db_settings(url: DbUrl) -> DbSettings:
+    return DbSettings(app=url)
+
+
+def _operator_settings(url: DbUrl) -> OperatorSettings:
+    return OperatorSettings(migrator=url)
+
+
 @pytest.mark.parametrize(
     ("settings", "env"),
-    [
-        (lambda url: DbSettings(app=url), "DURE_DB_URL"),
-        (lambda url: OperatorSettings(migrator=url), "DURE_MIGRATOR_DB_URL"),
-    ],
+    [(_db_settings, "DURE_DB_URL"), (_operator_settings, "DURE_MIGRATOR_DB_URL")],
     ids=["db", "operator"],
 )
-def test_settings_refuse_a_password_that_is_not_utf8_without_echoing_it(settings: Any, env: str) -> None:
+def test_settings_refuse_a_password_that_is_not_utf8_without_echoing_it(
+    settings: Callable[[DbUrl], object], env: str
+) -> None:
     # The driver fails to decode %FF with a UnicodeDecodeError whose .object holds the password bytes; DbUrl
     # must turn that into its placeholder, in the settings error and in its own repr.
     url = DbUrl(f"postgresql://dure_app:%FF{SECRET}@127.0.0.1:5432/dure")

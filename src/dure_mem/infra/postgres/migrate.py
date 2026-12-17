@@ -7,16 +7,15 @@ A file named NNN_*_candidate.sql is a draft for a later release, kept next to th
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
 
-import psycopg
+from dure_mem.infra.postgres.connection_type import Connection
 
 
 def migration_files(sql_dir: Path) -> list[Path]:
     return sorted(p for p in sql_dir.glob("[0-9][0-9][0-9]_*.sql") if not p.name.endswith("_candidate.sql"))
 
 
-def apply_migrations(conn: psycopg.Connection[Any], sql_dir: Path) -> list[str]:
+def apply_migrations(conn: Connection, sql_dir: Path) -> list[str]:
     """Run every migration in one transaction as the connected role, which must be the table owner.
     Returns the file names applied."""
     files = migration_files(sql_dir)

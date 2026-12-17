@@ -15,7 +15,6 @@ import sys
 from collections.abc import Mapping
 from dataclasses import asdict
 from datetime import UTC, datetime
-from typing import Any
 
 from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
@@ -36,7 +35,8 @@ EXISTING = [ExistingKnowledgeBrief(7, "목요일에는 배포하지 않는다", 
 
 
 def main(out_path: str) -> int:
-    exchanges: list[dict[str, Any]] = []
+    exchanges: list[dict[str, object]] = []
+    reasoning_effort_sent: list[bool] = []
     rows: list[LedgerRow] = []
 
     def recording(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
@@ -53,6 +53,7 @@ def main(out_path: str) -> int:
             "strict": sent["response_format"]["json_schema"]["strict"],
         }
         request["reasoning_effort_sent"] = "reasoning_effort" in sent
+        reasoning_effort_sent.append("reasoning_effort" in sent)
         exchanges.append({"request": request, "status": resp.status, "headers": dict(resp.headers), "body": parsed})
         return resp
 
@@ -71,7 +72,7 @@ def main(out_path: str) -> int:
     # Open the report before any paid call, so a bad path fails for free.
     with open(out_path, "w", encoding="utf-8") as f:
         scope = ScopeRef("bench-org", "team", "bench-team")
-        results: dict[str, Any] = {}
+        results: dict[str, object] = {}
         try:
             claims, unclaimed, meta = llm.extract_claims(TEXT, previous_text=None, scope=scope)
             results["extract"] = {"claims": [asdict(c) for c in claims], "unclaimed": unclaimed, "meta": asdict(meta)}
@@ -86,7 +87,7 @@ def main(out_path: str) -> int:
             "ran_at": datetime.now(UTC).isoformat(),
             "requested_model": llm.model,
             "configured_pinned_id": PINNED_MODEL_ID,
-            "sent_reasoning_effort": any(x["request"]["reasoning_effort_sent"] for x in exchanges),
+            "sent_reasoning_effort": any(reasoning_effort_sent),
             "results": results,
             "ledger": [{**asdict(r), "prompt_hmac": r.prompt_hmac.hex()} for r in rows],
             "spent_usd": llm.spent_usd,
@@ -99,7 +100,9 @@ def main(out_path: str) -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        print(__doc__, file=sys.stderr)
-        sys.exit(2)
-    sys.exit(main(sys.argv[1]))
+    match sys.argv:
+        case [_, out_path]:
+            sys.exit(main(out_path))
+        case _:
+            print(__doc__, file=sys.stderr)
+            sys.exit(2)

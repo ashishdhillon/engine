@@ -8,7 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated
 
 import pytest
 from fastapi import Depends, FastAPI
@@ -24,6 +24,7 @@ from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import IssuedToken
 from dure_mem.ports.tokens import TokenRecord
 from tests.auth_world import NOW, MemoryAudit, MemoryTokenStore, World
+from tests.untyped import untyped_caller
 
 
 def reason_of(world: World, headers: list[str]) -> str:
@@ -63,7 +64,7 @@ def test_an_issued_token_cannot_carry_the_digest_of_another_token():
         _ = IssuedToken("dure_plain", b"not-the-digest")  # pyright: ignore[reportCallIssue]
 
 
-GOOD_CALLER: dict[str, Any] = {
+GOOD_CALLER: dict[str, object] = {
     "org_id": "org-1",
     "principal_id": "alice",
     "team_id": "team-a",
@@ -87,17 +88,16 @@ GOOD_CALLER: dict[str, Any] = {
     ],
 )
 def test_a_caller_principal_refuses_invalid_fields(field: str, value: object, problem: str):
-    fields: dict[str, Any] = {**GOOD_CALLER, field: value}
     with pytest.raises(ValueError, match=problem):
-        _ = CallerPrincipal(**fields)
+        _ = untyped_caller(**{**GOOD_CALLER, field: value})
 
 
 def test_a_caller_principal_reports_every_problem_at_once():
-    fields: dict[str, Any] = {**GOOD_CALLER, "org_id": "", "principal_id": "", "team_id": ""}
+    fields = {**GOOD_CALLER, "org_id": "", "principal_id": "", "team_id": ""}
     with pytest.raises(
         ValueError, match="org id must not be blank; principal id must not be blank; team id must not be blank"
     ):
-        _ = CallerPrincipal(**fields)
+        _ = untyped_caller(**fields)
 
 
 class CountingStore:

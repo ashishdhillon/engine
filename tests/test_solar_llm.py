@@ -14,10 +14,10 @@ import threading
 import urllib.error
 from collections.abc import Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from email.message import Message
-from typing import Any, cast
+from typing import cast, override
 
 import pytest
 
@@ -29,37 +29,41 @@ from dure_mem.infra.upstage import pricing, transport
 from dure_mem.infra.upstage.fake import FakeLlm
 from dure_mem.infra.upstage.llm_client import ModelIdWarnings, SolarLlm, hmac_sha256
 from dure_mem.infra.upstage.pricing import PriceBand
-from dure_mem.infra.upstage.transport import HttpResponse, urllib_transport
+from dure_mem.infra.upstage.transport import HttpResponse, Transport, urllib_transport
 from dure_mem.ports.ledger import LedgerRow
 from dure_mem.ports.llm import (
     Condition,
     ExistingKnowledgeBrief,
     ExtractedClaimDraft,
+    Inconsistency,
     LlmComparisonResult,
     LlmPort,
+    RationaleCode,
+    Verdict,
 )
+from tests.untyped import JsonObject, json_list, json_object
 
 SCOPE = ScopeRef("org-1", "team", "team-a")
 NOW = datetime(2026, 12, 12, 3, 0, tzinfo=UTC)
 CANDIDATE = ExtractedClaimDraft("Deploys freeze on Fridays", "Deploys freeze on Fridays", ())
 EXISTING = [ExistingKnowledgeBrief(7, "Deploys freeze on Thursdays", "Deploys freeze on Thursdays", ())]
-DEFAULT_USAGE: Mapping[str, Any] = {"prompt_tokens": 1000, "completion_tokens": 200}
+DEFAULT_USAGE: Mapping[str, object] = {"prompt_tokens": 1000, "completion_tokens": 200}
 NO_CAP_WARNING = "DURE_LLM_BUDGET_USD is not set: LLM calls have no cost cap (development only)"
 HMAC_KEY = b"test-hmac-key"
 PROMPT_HMAC = hmac_sha256(HMAC_KEY)
 
 
 def ok(
-    content: Any,
+    content: object,
     *,
     model: object = "solar-mini-4-5-261203",
     usage: object = DEFAULT_USAGE,
     finish_reason: str = "stop",
-    raw_content: Any = None,
+    raw_content: object = None,
 ) -> HttpResponse:
     """A 200 answer. usage=None leaves the usage block out; raw_content replaces the JSON-encoded content."""
     message_content = json.dumps(content) if raw_content is None else raw_content
-    out: dict[str, Any] = {"choices": [{"message": {"content": message_content}, "finish_reason": finish_reason}]}
+    out: dict[str, object] = {"choices": [{"message": {"content": message_content}, "finish_reason": finish_reason}]}
     if model is not None:
         out["model"] = model
     if usage is not None:
@@ -67,7 +71,7 @@ def ok(
     return HttpResponse(200, {}, json.dumps(out).encode())
 
 
-def judge(**over: Any) -> dict[str, Any]:
+def judge(**over: object) -> dict[str, object]:
     base = {
         "verdict": "update",
         "target_revision_id": 7,
@@ -78,8 +82,14 @@ def judge(**over: Any) -> dict[str, Any]:
     return {**base, **over}
 
 
-def comparison(
-    verdict: Any, target: int | None, confidence: float, inconsistency: Any, preserved: bool, rationale: Any
+# Positional in LlmComparisonResult's field order, so each expected result reads as one row.
+def comparison(  # noqa: PLR0913, PLR0917
+    verdict: Verdict,
+    target: int | None,
+    confidence: float,
+    inconsistency: Inconsistency | None,
+    preserved: bool,
+    rationale: RationaleCode,
 ) -> LlmComparisonResult:
     return LlmComparisonResult(
         verdict=verdict,
@@ -95,9 +105,20 @@ def comparison(
 class Sent:
     url: str
     headers: dict[str, str]
-    body: dict[str, Any]
+    body: dict[str, object]
     raw: bytes
     timeout: float
+
+    def messages(self) -> list[JsonObject]:
+        return [json_object(message) for message in json_list(self.body["messages"])]
+
+    def content(self, index: int) -> str:
+        text = self.messages()[index]["content"]
+        assert isinstance(text, str)
+        return text
+
+    def json_schema(self) -> JsonObject:
+        return json_object(json_object(self.body["response_format"])["json_schema"])
 
 
 class Script:
@@ -116,13 +137,13 @@ class Script:
 
 
 def client(
-    script: Any, *, budget: float | None = None, now: datetime = NOW, **settings: Any
+    script: Transport, *, budget: float | None = None, now: datetime = NOW, **settings: object
 ) -> tuple[SolarLlm, list[LedgerRow], list[float]]:
     """A SolarLlm on script; settings are LlmSettings fields other than the key and the cap."""
     rows: list[LedgerRow] = []
     sleeps: list[float] = []
     llm = SolarLlm(
-        LlmSettings("test-key", budget_usd=budget, **settings),
+        replace(LlmSettings("test-key", budget_usd=budget), **settings),
         prompt_hmac=PROMPT_HMAC,
         transport=script,
         clock=lambda: now,
@@ -152,13 +173,12 @@ def test_judge_request_uses_alias_strict_schema_and_no_logprobs_or_reasoning_eff
     assert sent.body["max_tokens"] == 2048
     assert "logprobs" not in sent.body
     assert "reasoning_effort" not in sent.body
-    rf = sent.body["response_format"]
-    assert rf["type"] == "json_schema"
-    assert rf["json_schema"]["strict"] is True
-    assert rf["json_schema"]["name"] == "judge_v3"
+    assert json_object(sent.body["response_format"])["type"] == "json_schema"
+    assert sent.json_schema()["strict"] is True
+    assert sent.json_schema()["name"] == "judge_v3"
 
 
-def data_in(user_content: str) -> Any:
+def data_in(user_content: str) -> object:
     """The JSON a user message carries between its <data> tags."""
     assert user_content.startswith("<data>\n")
     assert user_content.endswith("\n</data>")
@@ -169,10 +189,11 @@ def test_judge_request_sends_the_judge_prompt_with_candidate_and_existing():
     script = Script(ok(judge()))
     llm, _, _ = client(script)
     llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
-    system, user = script.sent[0].body["messages"]
+    sent = script.sent[0]
+    system, _ = sent.messages()
     assert system["role"] == "system"
-    assert system["content"].startswith("Compare the candidate claim")
-    assert data_in(user["content"]) == {
+    assert sent.content(0).startswith("Compare the candidate claim")
+    assert data_in(sent.content(1)) == {
         "candidate": {"claim_text": "Deploys freeze on Fridays", "quote_text": "Deploys freeze on Fridays", "conditions": []},
         "existing": [
             {
@@ -189,19 +210,18 @@ def test_extract_request_sends_the_extract_prompt_and_the_text():
     script = Script(ok({"claims": [], "unclaimed_sentences": []}))
     llm, _, _ = client(script)
     llm.extract_claims("We freeze deploys on Fridays.", previous_text=None, scope=SCOPE)
-    body = script.sent[0].body
-    system, user = body["messages"]
-    assert "Extract every decision or fact the text states" in system["content"]
-    assert user["content"] == '<data>\n{"text": "We freeze deploys on Fridays."}\n</data>'
-    assert body["response_format"]["json_schema"]["name"] == "extract_v3"
-    assert body["temperature"] == 0
+    sent = script.sent[0]
+    assert "Extract every decision or fact the text states" in sent.content(0)
+    assert sent.content(1) == '<data>\n{"text": "We freeze deploys on Fridays."}\n</data>'
+    assert sent.json_schema()["name"] == "extract_v3"
+    assert sent.body["temperature"] == 0
 
 
 def test_extract_request_carries_the_previous_text_when_given():
     script = Script(ok({"claims": [], "unclaimed_sentences": []}))
     llm, _, _ = client(script)
     llm.extract_claims("Deploys freeze on Fridays.", previous_text="Deploys freeze on Thursdays.", scope=SCOPE)
-    user = script.sent[0].body["messages"][1]["content"]
+    user = script.sent[0].content(1)
     assert data_in(user) == {"previous_text": "Deploys freeze on Thursdays.", "text": "Deploys freeze on Fridays."}
 
 
@@ -222,7 +242,7 @@ def sent_user_content(call: str) -> str:
         case _:
             condition = Condition("unless", INJECTION, INJECTION)
             llm.compare_claim(CANDIDATE, [ExistingKnowledgeBrief(7, "c", "q", (condition,))], scope=SCOPE)
-    return script.sent[0].body["messages"][1]["content"]
+    return script.sent[0].content(1)
 
 
 SOURCE_TEXT_PLACES = ["extract-text", "extract-previous-text", "judge-candidate", "judge-existing-condition"]
@@ -238,14 +258,14 @@ def test_source_text_cannot_close_the_data_tags(call: str):
     assert "\\u003c/data\\u003e" in inner
 
 
-def strings_in(value: Any) -> list[str]:
+def strings_in(value: object) -> list[str]:
     match value:
         case str():
             return [value]
         case dict():
-            return [s for v in cast(dict[str, Any], value).values() for s in strings_in(v)]
+            return [s for v in cast(dict[str, object], value).values() for s in strings_in(v)]
         case list():
-            return [s for v in cast(list[Any], value) for s in strings_in(v)]
+            return [s for v in cast(list[object], value) for s in strings_in(v)]
         case _:
             return []
 
@@ -278,7 +298,7 @@ def test_a_literal_escape_in_the_source_round_trips_and_is_found_in_the_text():
     script = Script(ok(None, raw_content=answer))
     llm, _, _ = client(script)
     claims, _, _ = llm.extract_claims(raw, previous_text=None, scope=SCOPE)
-    user = script.sent[0].body["messages"][1]["content"]
+    user = script.sent[0].content(1)
     assert user == '<data>\n{"text": "a \\\\u003c b"}\n</data>'
     assert data_in(user) == {"text": "a \\u003c b"}
     assert claims[0].quote_text == "\\u003c b"
@@ -320,7 +340,7 @@ def extract_system_prompt() -> str:
     script = Script(ok({"claims": [], "unclaimed_sentences": []}))
     llm, _, _ = client(script)
     llm.extract_claims("Deploys freeze on Fridays.", previous_text="Deploys freeze on Thursdays.", scope=SCOPE)
-    return script.sent[0].body["messages"][0]["content"]
+    return script.sent[0].content(0)
 
 
 def test_extract_prompt_asks_for_the_claims_the_new_text_removed():
@@ -347,7 +367,7 @@ def judge_system_prompt() -> str:
     script = Script(ok(judge()))
     llm, _, _ = client(script)
     llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
-    return script.sent[0].body["messages"][0]["content"]
+    return script.sent[0].content(0)
 
 
 def test_judge_prompt_answers_deleted_for_a_claim_that_no_longer_applies():
@@ -836,7 +856,7 @@ def test_a_failing_ledger_does_not_replace_llm_unavailable_error(response: HttpR
         {"target_revision_id": True},
     ],
 )
-def test_judge_values_outside_the_contract_fail_instead_of_being_clamped(bad: dict[str, Any]):
+def test_judge_values_outside_the_contract_fail_instead_of_being_clamped(bad: dict[str, object]):
     llm, rows, _ = client(Script(ok(judge(**bad))))
     with pytest.raises(LlmUnavailableError) as e:
         llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
@@ -861,7 +881,7 @@ def test_model_output_quoted_in_an_error_is_cut():
         ({"verdict": "new", "target_revision_id": 99}, "unread_target"),
     ],
 )
-def test_inconsistent_judgment_is_returned_as_given_and_flagged(over: dict[str, Any], kind: str):
+def test_inconsistent_judgment_is_returned_as_given_and_flagged(over: dict[str, object], kind: str):
     """No raise (a raise would go to timed retry and be dropped), no rewrite."""
     llm, _, _ = client(Script(ok(judge(**over))))
     result, _ = llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
@@ -925,19 +945,22 @@ def test_extract_parses_claims_conditions_and_unclaimed_sentences():
     assert meta.model_version == "solar-mini-4-5-261203@extract-v3"
 
 
+WRONG_SHAPES: list[dict[str, object]] = [
+    {"claims": [{"claim_text": 1, "quote_text": "q", "conditions": []}], "unclaimed_sentences": []},
+    {"claims": [{"claim_text": "c", "quote_text": 2, "conditions": []}], "unclaimed_sentences": []},
+    {"claims": [{"claim_text": "c", "quote_text": "q", "conditions": [{"key": "k"}]}], "unclaimed_sentences": []},
+    {"claims": [], "unclaimed_sentences": [3]},
+    {"claims": {}, "unclaimed_sentences": []},
+    {"unclaimed_sentences": []},
+]
+
+
 @pytest.mark.parametrize(
     "content",
-    [
-        {"claims": [{"claim_text": 1, "quote_text": "q", "conditions": []}], "unclaimed_sentences": []},
-        {"claims": [{"claim_text": "c", "quote_text": 2, "conditions": []}], "unclaimed_sentences": []},
-        {"claims": [{"claim_text": "c", "quote_text": "q", "conditions": [{"key": "k"}]}], "unclaimed_sentences": []},
-        {"claims": [], "unclaimed_sentences": [3]},
-        {"claims": {}, "unclaimed_sentences": []},
-        {"unclaimed_sentences": []},
-    ],
+    WRONG_SHAPES,
     ids=["numeric-claim", "numeric-quote", "short-condition", "numeric-sentence", "claims-not-list", "no-claims"],
 )
-def test_extract_answers_of_the_wrong_shape_are_invalid_responses(content: dict[str, Any]):
+def test_extract_answers_of_the_wrong_shape_are_invalid_responses(content: dict[str, object]):
     llm, _, _ = client(Script(ok(content)))
     with pytest.raises(LlmUnavailableError) as e:
         llm.extract_claims("text", previous_text=None, scope=SCOPE)
@@ -1038,7 +1061,8 @@ def redirecting_api(request: pytest.FixtureRequest) -> Iterator[RedirectServers]
 
         do_POST = do_GET
 
-        def log_message(self, format: str, *args: Any) -> None:
+        @override
+        def log_message(self, format: str, *args: object) -> None:
             pass
 
     other = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
@@ -1049,7 +1073,8 @@ def redirecting_api(request: pytest.FixtureRequest) -> Iterator[RedirectServers]
             self.send_header("Location", f"http://127.0.0.1:{other.server_port}/v1/chat/completions")
             self.end_headers()
 
-        def log_message(self, format: str, *args: Any) -> None:
+        @override
+        def log_message(self, format: str, *args: object) -> None:
             pass
 
     api = http.server.HTTPServer(("127.0.0.1", 0), Api)
@@ -1092,7 +1117,9 @@ class Gate:
         self.peak_total = 0
 
     def __call__(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
-        org = data_in(json.loads(body)["messages"][1]["content"])["candidate"]["claim_text"]
+        candidate = json_object(json_object(data_in(json.loads(body)["messages"][1]["content"]))["candidate"])
+        org = candidate["claim_text"]
+        assert isinstance(org, str)
         with self.lock:
             self.in_flight[org] = self.in_flight.get(org, 0) + 1
             self.peak[org] = max(self.peak.get(org, 0), self.in_flight[org])

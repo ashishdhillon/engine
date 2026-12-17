@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any
-
-import psycopg
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from dure_mem.config import DbUrl, PoolSettings
 from dure_mem.errors import DbConnectError
+from dure_mem.infra.postgres.connection_type import Connection
 
-Pool = ConnectionPool[psycopg.Connection[Any]]
+Pool = ConnectionPool[Connection]
 
 
 def _server_timeouts(settings: PoolSettings) -> dict[str, str]:
@@ -26,7 +24,7 @@ def _server_timeouts(settings: PoolSettings) -> dict[str, str]:
 # A dead network path leaves a socket read blocked, and no server timeout reaches it. Keepalives probe an idle
 # connection after 30 s, every 10 s, 3 times; tcp_user_timeout drops one whose sent data stays unacknowledged
 # for 60 s, where the platform supports it.
-_TCP_KEEPALIVES: dict[str, Any] = {
+_TCP_KEEPALIVES: dict[str, int] = {
     "keepalives": 1,
     "keepalives_idle": 30,
     "keepalives_interval": 10,
@@ -47,7 +45,7 @@ def open_pool(url: str, settings: PoolSettings) -> Pool:
 
     timeouts = _server_timeouts(settings)
 
-    def configure(conn: psycopg.Connection[Any]) -> None:
+    def configure(conn: Connection) -> None:
         for name, value in timeouts.items():
             _ = conn.execute("SELECT set_config(%s, %s, false)", (name, value))
         conn.commit()

@@ -15,6 +15,8 @@ from dure_mem.errors import ErrorCode
 from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRejection
 from dure_mem.ports.tokens import TokenRecord
 
+READ_ONLY: frozenset[Scope] = frozenset({"memory:read"})
+
 NOW = datetime(2026, 12, 13, 3, 0, tzinfo=UTC)
 
 
@@ -95,7 +97,7 @@ class World:
         principal_id: str = "alice",
         kind: TokenKind = "agent",
         expires_at: datetime | None = None,
-        scopes: frozenset[Scope] = frozenset({"memory:read"}),
+        scopes: frozenset[Scope] = READ_ONLY,
     ) -> str:
         token = IssuedToken.new()
         token_id = f"tok-{next(self._ids)}"

@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import cast
 
 import pytest
 
 from dure_mem.domain.access import can_see_scope
 from dure_mem.domain.models import CallerPrincipal, ScopeRef
+from dure_mem.domain.tokens import Role
 
 
-def _caller(role: Any, principal_id: str = "p1") -> CallerPrincipal:
+def _caller(role: Role, principal_id: str = "p1") -> CallerPrincipal:
     return CallerPrincipal(
         org_id="o1",
         principal_id=principal_id,
@@ -47,7 +48,7 @@ CASES = [
     [case[1:] for case in CASES],
     ids=[case[0] for case in CASES],
 )
-def test_can_see_scope(role: Any, scope: ScopeRef, admin_review: bool, expected: bool) -> None:
+def test_can_see_scope(role: Role, scope: ScopeRef, admin_review: bool, expected: bool) -> None:
     assert can_see_scope(_caller(role), scope, admin_review=admin_review) is expected
 
 
@@ -67,7 +68,7 @@ def test_a_personal_scope_is_matched_by_principal_id_not_team_id() -> None:
     ["false", "no", "true", 1, 0, None],
     ids=["false-text", "no-text", "true-text", "one", "zero", "none"],
 )
-def test_admin_review_that_is_not_a_bool_is_refused(admin_review: Any) -> None:
+def test_admin_review_that_is_not_a_bool_is_refused(admin_review: object) -> None:
     # A JSON tool argument passed straight through must not turn admin review on by being truthy.
-    with pytest.raises(TypeError, match="^admin_review must be a bool, got "):
-        can_see_scope(_caller("admin"), ScopeRef("o1", "personal", "p2"), admin_review=admin_review)
+    with pytest.raises(TypeError, match=r"^admin_review must be a bool, got "):
+        can_see_scope(_caller("admin"), ScopeRef("o1", "personal", "p2"), admin_review=cast(bool, admin_review))

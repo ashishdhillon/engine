@@ -44,8 +44,27 @@ testpaths = ["tests"]
 target-version = "py312"
 line-length = 120
 
+[tool.ruff.lint]
+# Added to the defaults (E4, E7, E9, F).
+extend-select = ["B", "SIM", "UP", "PL", "C90", "RUF", "PERF", "PIE", "RET"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests write their expected values as literals, which is what PLR2004 reports.
+"tests/**" = ["PLR2004"]
+
 # basedpyright ignores [tool.pyright] once this section exists.
 [tool.basedpyright]
 pythonVersion = "3.12"
-# CI fails on errors only; the existing warnings are kept visible but do not fail the run.
-failOnWarnings = false
+failOnWarnings = true
+# Rules this project does not follow:
+# Values typed Any come from json.loads, argparse.Namespace and the driver. This rule reports every use of
+# such a value rather than the place it enters; reportExplicitAny still reports Any written in this code.
+reportAny = false
+# Results are dropped on purpose: cursor.execute, parser.add_argument, calls a test makes for their effect.
+reportUnusedCallResult = false
+# Long SQL and messages are split into adjacent string literals.
+reportImplicitStringConcatenation = false
+# Fakes keep the port's parameter names, and fixtures request other fixtures only for their setup.
+reportUnusedParameter = false
+# An attribute set from a typed __init__ parameter already has that type; annotating it again repeats it.
+reportUnannotatedClassAttribute = false

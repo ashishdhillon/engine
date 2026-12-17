@@ -3,13 +3,11 @@ both as bind parameters."""
 
 from __future__ import annotations
 
-from typing import Any
-
 from psycopg import sql
 
 from dure_mem.domain.models import KnowledgeRevision, ScopeRef
 from dure_mem.errors import StoreError
-from dure_mem.infra.postgres.session import Query, Session
+from dure_mem.infra.postgres.session import Query, Row, Session
 
 # The SQL form of domain.access.can_see_scope. It is written apart from that function on purpose:
 # tests/test_access_contract.py compares the two for every caller and scope.
@@ -67,7 +65,7 @@ _LIVE_AT = sql.SQL(
 _REVISION_COLUMNS = sql.SQL("revision_id, knowledge_id, org_id, scope_type, owner_id, claim_text, quote_text")
 
 
-def _revision(row: dict[str, Any]) -> KnowledgeRevision:
+def _revision(row: Row) -> KnowledgeRevision:
     return KnowledgeRevision(
         revision_id=row["revision_id"],
         knowledge_id=row["knowledge_id"],

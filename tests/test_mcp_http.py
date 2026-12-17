@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any, cast, get_args, override
@@ -18,6 +18,7 @@ from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.shared.exceptions import MCPError
 from pydantic import BaseModel
+from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.gzip import GZipMiddleware
 
@@ -34,15 +35,16 @@ from dure_mem.config import ServerSettings
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import ALL_SCOPES, Scope
 from dure_mem.errors import DureError, ErrorCode
-from dure_mem.ports.audit import EntryRejection
+from dure_mem.ports.audit import AuditPort, EntryRejection
 from tests.auth_world import NOW, AuditRow, MemoryAudit, World
 from tests.db import SQL_DIR
+from tests.untyped import JsonObject, json_list, json_object
 
 HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 WRITE_SCOPES: frozenset[Scope] = frozenset({"memory:write:personal", "memory:write:team", "memory:write:org"})
 
 
-def rpc(method: str, params: dict[str, Any], id_: int = 1) -> dict[str, Any]:
+def rpc(method: str, params: dict[str, object], id_: int = 1) -> dict[str, object]:
     return {"jsonrpc": "2.0", "id": id_, "method": method, "params": params}
 
 
@@ -61,43 +63,43 @@ class Strict(BaseModel):
     n: int
 
 
-def build_mcp(audit: Any) -> DureMCPServer:
+def build_mcp(audit: AuditPort) -> DureMCPServer:
     # Test-only tools next to the real rules. memory_policy and memory_delete keep their real entry rules.
     rules = {**TOOL_RULES, **dict.fromkeys(("whoami", "echo_count", "stale", "crash", "expected_failure", "protocol_error"), READ)}
     mcp = DureMCPServer(audit, rules)
 
     @mcp.tool()
-    def whoami(ctx: Context) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+    def whoami(ctx: Context) -> dict[str, str]:
         caller = tool_caller(ctx)
         return {"principal": caller.principal_id, "team": caller.team_id, "role": caller.role}
 
     @mcp.tool()
-    def echo_count(count: int, ctx: Context) -> dict[str, int]:  # pyright: ignore[reportUnusedFunction]
+    def echo_count(count: int, ctx: Context) -> dict[str, int]:
         return {"count": count}
 
     @mcp.tool()
-    def stale(ctx: Context) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+    def stale(ctx: Context) -> dict[str, str]:
         raise DureError("STALE_CHANGE_SET", "the proposal changed", new_change_set_id=42)
 
     @mcp.tool()
-    def crash(ctx: Context) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+    def crash(ctx: Context) -> dict[str, str]:
         _ = Strict.model_validate({"n": "not a number"})  # a bug in our code, not the caller's input
         return {}
 
     @mcp.tool()
-    def expected_failure(ctx: Context) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+    def expected_failure(ctx: Context) -> dict[str, str]:
         raise ToolError("the tool chose to fail")
 
     @mcp.tool()
-    def protocol_error(ctx: Context) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+    def protocol_error(ctx: Context) -> dict[str, str]:
         raise MCPError(-32042, "the tool raised a protocol error")
 
     @mcp.tool()
-    def memory_policy(ctx: Context) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+    def memory_policy(ctx: Context) -> dict[str, str]:
         return {"policy": "ok"}
 
     @mcp.tool()
-    def memory_delete(action: str, ctx: Context) -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+    def memory_delete(action: str, ctx: Context) -> dict[str, str]:
         return {"ran": action}
 
     return mcp
@@ -110,22 +112,22 @@ def client(world: World, audit: MemoryAudit) -> Iterator[TestClient]:
         yield c
 
 
-def post(client: TestClient, body: dict[str, Any], token: str | None, **extra: str):
+def post(client: TestClient, body: dict[str, object], token: str | None, **extra: str):
     headers = dict(HEADERS, **extra)
     if token is not None:
         headers["Authorization"] = f"Bearer {token}"
     return client.post(MCP_PATH, json=body, headers=headers)
 
 
-def call(client: TestClient, token: str, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+def call(client: TestClient, token: str, tool: str, arguments: Mapping[str, object]) -> JsonObject:
     response = post(client, rpc("tools/call", {"name": tool, "arguments": arguments}, 3), token)
     assert response.status_code == 200
-    return response.json()["result"]
+    return json_object(response.json()["result"])
 
 
-def envelope(result: dict[str, Any]) -> dict[str, Any]:
+def envelope(result: JsonObject) -> JsonObject:
     assert result["isError"] is True
-    return result["structuredContent"]
+    return json_object(result["structuredContent"])
 
 
 def test_initialize_answers_at_the_mcp_path_with_a_valid_token(client: TestClient, world: World) -> None:
@@ -189,7 +191,7 @@ def test_each_allowed_loopback_host_keeps_the_host_check(world: World, audit: Me
 # Each would make the SDK skip its Host check while looking like a loopback address, or like no setting at all.
 @pytest.mark.parametrize("host", ["", " ", "LOCALHOST", "localhost.", "[::1]", "127.0.0.2", " 127.0.0.1", "0:0:0:0:0:0:0:1"])
 def test_a_host_that_would_turn_the_host_check_off_unnoticed_is_refused(host: str) -> None:
-    with pytest.raises(ValueError, match="ServerSettings.host"):
+    with pytest.raises(ValueError, match=r"ServerSettings\.host"):
         _ = ServerSettings(host=host)
 
 
@@ -228,7 +230,7 @@ def test_unknown_arguments_are_checked_before_scope(client: TestClient, world: W
 
 def test_a_schema_violation_names_the_field(client: TestClient, world: World, audit: MemoryAudit) -> None:
     body = envelope(call(client, world.issue(), "echo_count", {"count": "many"}))
-    assert (body["error_code"], body["details"]["field"]) == ("INVALID_ARGUMENT", "count")
+    assert (body["error_code"], json_object(body["details"])["field"]) == ("INVALID_ARGUMENT", "count")
     assert audit.rows == []
 
 
@@ -287,7 +289,7 @@ def test_the_scope_table_covers_exactly_the_listed_tools() -> None:
 
 
 def test_request_delete_needs_only_a_write_scope() -> None:
-    assert ACTION_RULES == {("memory_delete", "request_delete"): EntryRule(WRITE_SCOPES)}
+    assert dict(ACTION_RULES) == {("memory_delete", "request_delete"): EntryRule(WRITE_SCOPES)}
 
 
 def test_every_scope_in_the_tables_is_a_known_scope() -> None:
@@ -297,7 +299,7 @@ def test_every_scope_in_the_tables_is_a_known_scope() -> None:
 
 @pytest.mark.parametrize("arguments", [{}, {"action": "delete"}, {"action": "DELETE"}, {"action": " request_delete"}, {"action": ["request_delete"]}])
 def test_memory_delete_needs_the_delete_scope_unless_the_action_is_exactly_request_delete(
-    client: TestClient, world: World, audit: MemoryAudit, arguments: dict[str, Any]
+    client: TestClient, world: World, audit: MemoryAudit, arguments: dict[str, object]
 ) -> None:
     token = world.issue(scopes=frozenset({"memory:write:personal"}))
     body = envelope(call(client, token, "memory_delete", arguments))
@@ -327,21 +329,21 @@ def test_a_validation_error_inside_a_tool_is_a_server_error_not_invalid_argument
     result = call(client, world.issue(), "crash", {})
     assert result["isError"] is True
     assert result.get("structuredContent") is None
-    assert result["content"][0]["text"] == "Error executing tool crash"
+    assert json_object(json_list(result["content"])[0])["text"] == "Error executing tool crash"
 
 
 def test_a_tool_error_from_a_tool_passes_through_without_the_envelope(client: TestClient, world: World) -> None:
     result = call(client, world.issue(), "expected_failure", {})
     assert result["isError"] is True
     assert result.get("structuredContent") is None
-    assert result["content"][0]["text"] == "Error executing tool expected_failure: the tool chose to fail"
+    assert json_object(json_list(result["content"])[0])["text"] == "Error executing tool expected_failure: the tool chose to fail"
 
 
 def test_an_unknown_tool_gets_the_sdk_answer(client: TestClient, world: World) -> None:
     result = call(client, world.issue(), "nope", {})
     assert result["isError"] is True
     assert result.get("structuredContent") is None
-    assert result["content"][0]["text"] == "Unknown tool: nope"
+    assert json_object(json_list(result["content"])[0])["text"] == "Unknown tool: nope"
 
 
 def test_a_protocol_error_from_a_tool_reaches_the_client_as_a_protocol_error(client: TestClient, world: World) -> None:
@@ -363,7 +365,8 @@ def test_an_mcp_app_with_middleware_of_its_own_is_refused(
     mcp = build_mcp(audit)
     build_app = mcp.streamable_http_app
 
-    def with_middleware(**kwargs: Any) -> Any:
+    # Passes the keyword arguments through to the real streamable_http_app unchanged.
+    def with_middleware(**kwargs: Any) -> Starlette:  # pyright: ignore[reportExplicitAny]
         app = build_app(**kwargs)
         app.user_middleware.append(Middleware(GZipMiddleware))
         return app
@@ -434,13 +437,14 @@ def test_a_failing_audit_store_keeps_its_text_on_the_server(world: World) -> Non
     with TestClient(create_app(world.verifier, build_mcp(FailingAudit())), base_url="http://127.0.0.1:8000") as c:
         result = call(c, world.issue(scopes=frozenset({"memory:read"})), "memory_policy", {})
     assert result["isError"] is True
-    assert result["content"][0]["text"] == "Error executing tool memory_policy"
+    assert json_object(json_list(result["content"])[0])["text"] == "Error executing tool memory_policy"
 
 
 def test_a_known_tool_called_without_a_request_context_does_not_run(audit: MemoryAudit) -> None:
     mcp = build_mcp(audit)
     with pytest.raises(UnexpectedToolError):
-        _ = anyio.run(mcp.call_tool, "memory_policy", {}, None)  # its body never reads the caller
+        no_arguments: dict[str, object] = {}
+        _ = anyio.run(mcp.call_tool, "memory_policy", no_arguments, None)  # its body never reads the caller
 
 
 def test_a_tool_without_an_entry_rule_cannot_be_registered(audit: MemoryAudit) -> None:
@@ -448,7 +452,7 @@ def test_a_tool_without_an_entry_rule_cannot_be_registered(audit: MemoryAudit) -
     with pytest.raises(RuntimeError, match="no entry rule"):
 
         @mcp.tool()
-        def unruled() -> dict[str, str]:  # pyright: ignore[reportUnusedFunction]
+        def unruled() -> dict[str, str]:
             return {}
 
 

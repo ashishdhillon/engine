@@ -11,12 +11,11 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any
 
-import psycopg
 from psycopg.rows import dict_row
 
 from dure_mem.errors import DbRoleError
+from dure_mem.infra.postgres.connection_type import Connection
 
 # The schema every checked table lives in.
 _SCHEMA = "public"
@@ -45,11 +44,11 @@ _POLICIES: Mapping[str, _TablePolicy] = MappingProxyType(
 )
 
 
-def verify_db_role(conn: psycopg.Connection[Any]) -> None:
+def verify_db_role(conn: Connection) -> None:
     """Raise DbRoleError listing every problem, or return if the connected role is safe to serve requests."""
     attributes = _role_attribute_problems(conn)
     missing = _missing_tables(conn)
-    problems = [
+    problems: list[str] = [
         *attributes,
         *_login_role_problems(conn),
         *_membership_problems(conn),
@@ -63,7 +62,7 @@ def verify_db_role(conn: psycopg.Connection[Any]) -> None:
         raise DbRoleError(problems)
 
 
-def _role_attribute_problems(conn: psycopg.Connection[Any]) -> list[str]:
+def _role_attribute_problems(conn: Connection) -> list[str]:
     with conn.cursor(row_factory=dict_row) as cur:
         row = cur.execute(
             "SELECT rolsuper, rolcreatedb, rolcreaterole, rolbypassrls FROM pg_roles WHERE rolname = current_user"
@@ -73,12 +72,12 @@ def _role_attribute_problems(conn: psycopg.Connection[Any]) -> list[str]:
     return [name.removeprefix("rol") for name, enabled in row.items() if enabled]
 
 
-def _login_role_problems(conn: psycopg.Connection[Any]) -> list[str]:
+def _login_role_problems(conn: Connection) -> list[str]:
     row = conn.execute("SELECT session_user::text WHERE session_user <> current_user").fetchone()
     return [] if row is None else [f"logged in as {row[0]}, not as the checked role"]
 
 
-def _membership_problems(conn: psycopg.Connection[Any]) -> list[str]:
+def _membership_problems(conn: Connection) -> list[str]:
     # DISTINCT: from PostgreSQL 16 on, a membership granted by two grantors is two rows.
     rows = conn.execute(
         "SELECT DISTINCT r.rolname FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid"
@@ -87,21 +86,21 @@ def _membership_problems(conn: psycopg.Connection[Any]) -> list[str]:
     return [f"member of {name}" for (name,) in rows]
 
 
-def _missing_tables(conn: psycopg.Connection[Any]) -> list[str]:
+def _missing_tables(conn: Connection) -> list[str]:
     rows = conn.execute(
         "SELECT t FROM unnest(%s::text[]) AS t WHERE to_regclass(%s || '.' || t) IS NULL", (list(_POLICIES), _SCHEMA)
     ).fetchall()
     return [f"table {t} is missing" for (t,) in rows]
 
 
-def _privilege_problems(conn: psycopg.Connection[Any]) -> Iterator[str]:
+def _privilege_problems(conn: Connection) -> Iterator[str]:
     for table, policy in _POLICIES.items():
         forbidden = tuple(p for p in _TABLE_PRIVILEGES if p not in policy.may)
         yield from _forbidden_privileges_held(conn, table, forbidden)
         yield from _unexpected_updatable_columns(conn, table, allowed=policy.updatable)
 
 
-def _forbidden_privileges_held(conn: psycopg.Connection[Any], table: str, privileges: tuple[str, ...]) -> list[str]:
+def _forbidden_privileges_held(conn: Connection, table: str, privileges: tuple[str, ...]) -> list[str]:
     found: list[str] = []
     for privilege in privileges:
         row = conn.execute(
@@ -112,7 +111,7 @@ def _forbidden_privileges_held(conn: psycopg.Connection[Any], table: str, privil
     return found
 
 
-def _unexpected_updatable_columns(conn: psycopg.Connection[Any], table: str, allowed: tuple[str, ...]) -> list[str]:
+def _unexpected_updatable_columns(conn: Connection, table: str, allowed: tuple[str, ...]) -> list[str]:
     # A table-level UPDATE grant shows up on every column, so this also catches it.
     rows = conn.execute(
         """

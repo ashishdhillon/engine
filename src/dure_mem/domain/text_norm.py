@@ -21,7 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import cast
 
-type JsonValue = None | bool | int | float | str | Sequence[JsonValue] | Mapping[str, JsonValue]
+type JsonValue = bool | int | float | str | Sequence[JsonValue] | Mapping[str, JsonValue] | None
 
 _DIFF_HASH_PREFIX = "hmac-sha256:"
 _SHA256_BYTES = 32
@@ -110,18 +110,7 @@ def _canonical(value: object, clean: Callable[[str], str]) -> str:
         case str():
             return json.dumps(clean(value), ensure_ascii=False)
         case Mapping():
-            pairs = cast("Mapping[object, object]", value)
-            members: dict[str, str] = {}
-            for name, item in pairs.items():
-                # json.dumps would turn 1 into "1"; a hashed payload must not change shape without notice.
-                if not isinstance(name, str):
-                    raise TypeError(f"an object name must be a string, got {type(name).__name__}")
-                members[clean(name)] = _canonical(item, clean)
-            if len(members) != len(pairs):
-                raise ValueError("two object names are equal after normalization")
-            # The RFC orders names by UTF-16 code unit, which differs from code-point order above U+FFFF.
-            ordered = sorted(members, key=lambda name: name.encode("utf-16-be"))
-            return "{" + ",".join(f"{json.dumps(name, ensure_ascii=False)}:{members[name]}" for name in ordered) + "}"
+            return _canonical_object(cast("Mapping[object, object]", value), clean)
         case bytes() | bytearray() | memoryview():
             # These are sequences of ints, so without this case a digest would be written as an array of numbers.
             raise TypeError("bytes are not a JSON value")
@@ -130,6 +119,26 @@ def _canonical(value: object, clean: Callable[[str], str]) -> str:
             return "[" + ",".join(_canonical(item, clean) for item in items) + "]"
         case _:
             raise TypeError(f"not a JSON value: {type(value).__name__}")
+
+
+def _canonical_object(pairs: Mapping[object, object], clean: Callable[[str], str]) -> str:
+    members: dict[str, str] = {}
+    for name, item in pairs.items():
+        # json.dumps would turn 1 into "1"; a hashed payload must not change shape without notice.
+        if not isinstance(name, str):
+            raise TypeError(f"an object name must be a string, got {type(name).__name__}")
+        members[clean(name)] = _canonical(item, clean)
+    if len(members) != len(pairs):
+        raise ValueError("two object names are equal after normalization")
+    # The RFC orders names by UTF-16 code unit, which differs from code-point order above U+FFFF.
+    ordered = sorted(members, key=lambda name: name.encode("utf-16-be"))
+    return "{" + ",".join(f"{json.dumps(name, ensure_ascii=False)}:{members[name]}" for name in ordered) + "}"
+
+
+# ECMAScript writes a number without an exponent while its decimal point position is in this range, that is
+# for magnitudes from 1e-6 up to but not including 1e21 (Number::toString).
+_MAX_PLAIN_POINT = 21
+_MIN_PLAIN_POINT = -6
 
 
 def _number(value: float) -> str:
@@ -154,11 +163,11 @@ def _number(value: float) -> str:
     point = len(whole) + int(exponent or "0") - (len(padded) - len(digits))
     digits = digits.rstrip("0")
     count = len(digits)
-    if count <= point <= 21:
+    if count <= point <= _MAX_PLAIN_POINT:
         body = digits + "0" * (point - count)
-    elif 0 < point <= 21:
+    elif 0 < point <= _MAX_PLAIN_POINT:
         body = f"{digits[:point]}.{digits[point:]}"
-    elif -6 < point <= 0:
+    elif _MIN_PLAIN_POINT < point <= 0:
         body = "0." + "0" * -point + digits
     else:
         first, rest = digits[0], digits[1:]

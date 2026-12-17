@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
-from typing import Any
+from typing import Any, NoReturn
 
 import psycopg
 import pytest
@@ -17,6 +18,7 @@ from dure_mem.errors import (
     StoreError,
     StoreUnavailableError,
 )
+from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.pool import Pool
 from dure_mem.infra.postgres.session import Session
 from dure_mem.infra.postgres.uow import PgStore
@@ -102,10 +104,8 @@ def test_connection_lost_before_the_transaction_starts_gets_one_more_attempt(see
 def test_commit_is_refused_after_a_caught_database_failure(seeded: Seeded) -> None:
     with open_store(seeded.db.app_url) as (store, _), pointer_locked(seeded.db.migrator_url, "acme-org"):  # noqa: SIM117
         with pytest.raises(CommitRefusedError) as caught, store.write_tx(caller()) as uow:
-            try:
+            with contextlib.suppress(LockTimeoutError):
                 uow.commit_release_lock()
-            except LockTimeoutError:
-                pass
 
     assert isinstance(caught.value.__cause__, LockTimeoutError)
 
@@ -120,7 +120,7 @@ def test_a_statement_after_the_transaction_timeout_is_refused(seeded: Seeded) ->
     settings = SHORT_TRANSACTION
     with (
         open_store(seeded.db.app_url, settings) as (store, _),
-        pytest.raises(StoreError, match="^the transaction ran past transaction_timeout") as caught,
+        pytest.raises(StoreError, match=r"^the transaction ran past transaction_timeout") as caught,
         store.write_tx(caller()) as uow,
     ):
         _ = uow.commit_release_lock()
@@ -139,10 +139,8 @@ def test_a_caught_transaction_timeout_still_refuses_the_commit(seeded: Seeded) -
     ):
         _ = uow.commit_release_lock()
         time.sleep(0.4)
-        try:
+        with contextlib.suppress(StoreError):
             _ = uow.releases.current_id()
-        except StoreError:
-            pass
 
 
 def test_commit_is_refused_after_a_caught_failure_outside_the_database(seeded: Seeded) -> None:
@@ -152,10 +150,8 @@ def test_commit_is_refused_after_a_caught_failure_outside_the_database(seeded: S
         store.write_tx(caller()) as uow,
     ):
         release = uow.releases.current_id()
-        try:
+        with contextlib.suppress(ValueError):
             _ = uow.knowledge.list_visible(release, limit=0)
-        except ValueError:
-            pass
 
     assert isinstance(caught.value.__cause__, ValueError)
 
@@ -221,7 +217,10 @@ def test_an_interrupt_while_starting_returns_the_connection(
     settings = PoolSettings(min_size=1, max_size=1, checkout_timeout_s=0.5, lock_timeout_s=0.2)
     real_execute = psycopg.Connection.execute
 
-    def interrupted(self: psycopg.Connection[Any], query: Any, *args: Any, **kwargs: Any) -> Any:
+    # Stands in for Connection.execute: SET TRANSACTION is interrupted, any other call is passed through as is.
+    def interrupted(
+        self: Connection, query: Any, *args: Any, **kwargs: Any  # pyright: ignore[reportExplicitAny]
+    ) -> Any:  # pyright: ignore[reportExplicitAny]
         if str(query).startswith("SET TRANSACTION"):
             raise KeyboardInterrupt
         return real_execute(self, query, *args, **kwargs)
@@ -239,7 +238,7 @@ def test_an_interrupt_while_starting_returns_the_connection(
 
 
 def test_a_failure_at_commit_leaves_as_a_store_error(store: PgStore, monkeypatch: pytest.MonkeyPatch) -> None:
-    def deferred_check_fails(self: psycopg.Connection[Any]) -> None:
+    def deferred_check_fails(self: Connection) -> None:
         raise psycopg.errors.CheckViolation("confirm release has no decision record")
 
     with pytest.raises(StoreError) as caught, store.write_tx(caller()) as uow:
@@ -260,15 +259,13 @@ def test_a_closed_pool_gives_a_store_error_that_is_not_retryable(seeded: Seeded)
 
 
 def test_commit_is_refused_after_a_caught_interrupt(store: PgStore, monkeypatch: pytest.MonkeyPatch) -> None:
-    def interrupted(self: Session, query: Any, params: Any) -> list[dict[str, Any]]:
+    def interrupted(self: Session, query: object, params: object) -> NoReturn:
         raise KeyboardInterrupt
 
     with pytest.raises(CommitRefusedError), store.write_tx(caller()) as uow:
         monkeypatch.setattr(Session, "fetch", interrupted)
-        try:
+        with contextlib.suppress(KeyboardInterrupt):
             _ = uow.releases.current_id()
-        except KeyboardInterrupt:
-            pass
         monkeypatch.undo()
 
 
@@ -298,10 +295,8 @@ def test_a_refused_commit_rolls_back_before_returning_the_connection(
         store.write_tx(caller()) as uow,
     ):
         uow.commit_release_lock()
-        try:
+        with contextlib.suppress(ValueError):
             _ = uow.knowledge.list_visible(uow.releases.current_id(), limit=0)
-        except ValueError:
-            pass
 
     assert POOL_ROLLBACK_WARNING not in caplog.text
 
