@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12, <3.15"
 resolution-markers = [
     "python_full_version >= '3.14'",
@@ -217,6 +217,7 @@ dependencies = [
     { name = "fastapi" },
     { name = "mcp" },
     { name = "psycopg", extra = ["binary"] },
+    { name = "psycopg-pool" },
 ]
 
 [package.dev-dependencies]
@@ -233,6 +234,7 @@ requires-dist = [
     { name = "fastapi", specifier = ">=0.115" },
     { name = "mcp", specifier = ">=2.3,<3" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
+    { name = "psycopg-pool", specifier = ">=3.2" },
 ]
 
 [package.metadata.requires-dev]
@@ -504,6 +506,18 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/a4/b4/938b3d93c3e6850efa86ff940cadd43dbc4af32a148225c7ddee9afb1e1f/psycopg_binary-3.3.10-cp314-cp314-musllinux_1_2_riscv64.whl", hash = "sha256:e12824c00b5ac691277ba49529ae7d5985e8a6a98a1b6cb383863fb83500d579", size = 3321132, upload-time = "2026-12-08T10:25:55.368Z" },
     { url = "https://files.pythonhosted.org/packages/bd/f5/9a11c6c35ca43fee5e75df7c949d70fe19e4a6ae38afc422b9a1b1340f0a/psycopg_binary-3.3.10-cp314-cp314-musllinux_1_2_x86_64.whl", hash = "sha256:23ee851a9f325c58ea96732446eace1b4e86f26009d69894ce5304b1986d39b4", size = 3632510, upload-time = "2026-12-08T10:25:58.935Z" },
     { url = "https://files.pythonhosted.org/packages/d6/f1/8f885335595c1b876057dc68753a2050d563b37974da82cfd0507b483e28/psycopg_binary-3.3.10-cp314-cp314-win_amd64.whl", hash = "sha256:9440af15b23eda26c93a1f0021c8a4c0cb3f79e0163080ec2453bb4b9622958f", size = 3010762, upload-time = "2026-12-08T10:26:02.319Z" },
+]
+
+[[package]]
+name = "psycopg-pool"
+version = "3.3.4"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ec/f4/bc762708d6dafd1038b15bd4c933cfa4ed9074af3fae9c79991db4858856/psycopg_pool-3.3.4.tar.gz", hash = "sha256:ef1db57fb80c10f7a9bd378fc076a528daf16c1bc6175ca2dedf938ccf05b01f", size = 33892, upload-time = "2026-12-08T10:27:08.997Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f5/e4/1f7849571176e45c606c1ee06d9a47963a21ec32bf6e1d9e1bbddcb2fc29/psycopg_pool-3.3.4-py3-none-any.whl", hash = "sha256:be97c68ac0bf7c9eb95cd9640a5844e0eff3c5151df8805894d8873f30a8cecd", size = 42507, upload-time = "2026-12-08T10:27:04.944Z" },
 ]
 
 [[package]]

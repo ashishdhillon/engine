@@ -39,7 +39,9 @@ from typing import Literal
 PACKAGE = "dure_mem"
 SRC = Path(__file__).resolve().parents[1] / "src" / PACKAGE
 
-ACCESS_PATH = frozenset({"infra/postgres/pool.py", "infra/postgres/uow.py", "infra/postgres/repos.py"})
+ACCESS_PATH = frozenset(
+    {"infra/postgres/pool.py", "infra/postgres/session.py", "infra/postgres/uow.py", "infra/postgres/repos.py"}
+)
 DRIVERS = frozenset({"psycopg", "psycopg_pool", "psycopg2", "asyncpg", "sqlite3", "sqlalchemy"})
 SQL_CALLS = frozenset({"execute", "executemany"})
 GUARDED_CONSTRUCTORS = frozenset({"CallerPrincipal", "InternalCapability"})

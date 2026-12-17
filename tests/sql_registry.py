@@ -25,6 +25,7 @@ REGISTRY: tuple[Entry, ...] = (
         allowed_callers=frozenset(
             {
                 "infra/postgres/connection.py",
+                "infra/postgres/pool.py",
                 "adapters/cli.py",
                 "adapters/mcp/server.py",
                 "infra/upstage/llm_client.py",

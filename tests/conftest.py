@@ -21,8 +21,10 @@ import pytest
 from psycopg import sql
 
 from dure_mem.infra.postgres.migrate import apply_migrations
+from dure_mem.infra.postgres.uow import PgStore
 from tests.auth_world import World
 from tests.db import SQL_DIR, DbUnderTest, temporary_database, with_db
+from tests.store_db import Seeded, open_store, seed
 
 APP_PASSWORD = "dure-app-test-password"
 
@@ -76,6 +78,19 @@ def empty_db(admin_url: str, template_db: str) -> Iterator[DbUnderTest]:
     already exists: a test applying 001 here must not race another worker creating the role."""
     with temporary_database(admin_url, f"dure_e_{uuid.uuid4().hex[:12]}") as name:
         yield _db_under_test(admin_url, name)
+
+
+@pytest.fixture
+def seeded(fresh_db: DbUnderTest) -> Seeded:
+    """fresh_db with the 14-bucket seed of tests/store_db.py."""
+    return Seeded(db=fresh_db, revisions=seed(fresh_db.migrator_url))
+
+
+@pytest.fixture
+def store(seeded: Seeded) -> Iterator[PgStore]:
+    """An app-role store on the seeded database, with the short test timeouts."""
+    with open_store(seeded.db.app_url) as (pg_store, _):
+        yield pg_store
 
 
 @pytest.fixture

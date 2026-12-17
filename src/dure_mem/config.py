@@ -133,6 +133,66 @@ class OperatorSettings:
         return self.migrator.text
 
 
+# Postgres takes its timeouts in whole milliseconds up to INT_MAX, and 0 means no limit, so a value below 1 ms
+# would silently turn the limit off.
+SERVER_TIMEOUT_MIN_S = 0.001
+SERVER_TIMEOUT_MAX_S = 2_147_483.647
+
+
+@dataclass(frozen=True)
+class PoolSettings:
+    """The per-process connection pool. A deployment may lower the sizes to stay under the server's connection
+    limit. The three server timeouts are the same for every request, so they are session settings on each
+    pooled connection:
+    - lock_timeout_s bounds every row and advisory lock wait.
+    - statement_timeout_s bounds one statement, its lock waits included, so it must be above lock_timeout_s
+      for a lock wait to end as a lock timeout.
+    - idle_in_transaction_timeout_s ends the session of a transaction that stays open with no statement
+      running, so a stalled write cannot hold the release lock longer than that.
+
+    transaction_timeout_s bounds a whole transaction that keeps running short statements. The store enforces
+    it, not the server, because Postgres has transaction_timeout only from 17: no statement starts after it.
+    """
+
+    min_size: int = 1
+    max_size: int = 10
+    checkout_timeout_s: float = 5.0
+    lock_timeout_s: float = 5.0
+    statement_timeout_s: float = 30.0
+    idle_in_transaction_timeout_s: float = 30.0
+    transaction_timeout_s: float = 60.0
+
+    def __post_init__(self) -> None:
+        problems: list[str] = []
+        if self.max_size < 1:
+            problems.append("max_size must be at least 1")
+        if not 0 <= self.min_size <= self.max_size:
+            problems.append("min_size must be between 0 and max_size")
+        problems += [
+            f"{name} must be a finite number above 0"
+            for name, value in (
+                ("checkout_timeout_s", self.checkout_timeout_s),
+                ("transaction_timeout_s", self.transaction_timeout_s),
+            )
+            if not (math.isfinite(value) and value > 0)
+        ]
+        server_timeouts = (
+            ("lock_timeout_s", self.lock_timeout_s),
+            ("statement_timeout_s", self.statement_timeout_s),
+            ("idle_in_transaction_timeout_s", self.idle_in_transaction_timeout_s),
+        )
+        # NaN fails both comparisons, so it is reported here too.
+        problems += [
+            f"{name} must be between {SERVER_TIMEOUT_MIN_S} and {SERVER_TIMEOUT_MAX_S} seconds"
+            for name, value in server_timeouts
+            if not SERVER_TIMEOUT_MIN_S <= value <= SERVER_TIMEOUT_MAX_S
+        ]
+        if self.statement_timeout_s <= self.lock_timeout_s:
+            problems.append("statement_timeout_s must be above lock_timeout_s, so a lock wait ends as a lock timeout")
+        if problems:
+            raise ValueError("invalid pool settings: " + "; ".join(problems))
+
+
 # The only host values for which the MCP SDK checks the Host header (DNS rebinding protection).
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 

@@ -52,14 +52,15 @@ class StoreError(Exception):
 
 
 class StoreAccessError(StoreError):
-    """The store refused to open a transaction: no valid caller, admin review for a caller who is not an
-    admin, or an internal capability for another org. The entry checks should have stopped the request
-    first, so this is a server bug, not a caller error."""
+    """The store refused to open a transaction: no valid caller, an admin_review that is not a bool or is for a
+    caller who is not an admin, or an internal capability for another org. The entry checks should have
+    stopped the request first, so this is a server bug, not a caller error."""
 
 
 class StoreUnavailableError(StoreError):
     """No connection could be had, or it was lost. A connection lost inside a write transaction is not
-    retryable, because the write may or may not have committed."""
+    retryable. Only a loss during COMMIT leaves it unknown whether the write committed, but the store does not
+    tell that loss from an earlier one, so it treats every loss in a write transaction alike."""
 
     def __init__(self, message: str, *, retryable: bool, sqlstate: str | None = None) -> None:
         super().__init__(message, sqlstate=sqlstate)

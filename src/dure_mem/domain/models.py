@@ -113,3 +113,14 @@ class InternalCapability:
         if not isinstance(reason, str) or reason.strip() == "":  # pyright: ignore[reportUnnecessaryIsInstance]
             problems.append("reason is blank")
         _raise_if_any("internal capability", problems)
+
+
+@dataclass(frozen=True)
+class KnowledgeRevision:
+    """An active knowledge revision as a caller reads it."""
+
+    revision_id: int
+    knowledge_id: int
+    scope: ScopeRef
+    claim_text: str
+    quote_text: str

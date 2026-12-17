@@ -362,7 +362,8 @@ CREATE TABLE IF NOT EXISTS knowledge_revisions (
   CHECK (status <> 'deleted' OR (claim_text IS NULL AND quote_text IS NULL AND emb IS NULL)),
   CHECK (hold_reason IS DISTINCT FROM 'source_deleted'
          OR (claim_text IS NULL AND quote_text IS NULL AND emb IS NULL)),
-  CHECK (status = 'deleted' OR hold_reason = 'source_deleted'
+  -- IS NOT DISTINCT FROM: hold_reason is NULL on an active row, and a NULL term would let the CHECK pass.
+  CHECK (status = 'deleted' OR hold_reason IS NOT DISTINCT FROM 'source_deleted'
          OR (claim_text IS NOT NULL AND quote_text IS NOT NULL))
 );
 

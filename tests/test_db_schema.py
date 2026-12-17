@@ -72,3 +72,50 @@ def test_no_git_author_values_in_constraints(fresh_db: DbUnderTest, value: str) 
             (f"%'{value}'%",),
         ).fetchall()
     assert rows == []
+
+
+@pytest.mark.parametrize(
+    ("status", "hold_reason", "claim_text", "quote_text", "allowed"),
+    [
+        ("active", None, None, "q", False),
+        ("active", None, "c", None, False),
+        ("active", None, None, None, False),
+        ("held", "quote_lost", None, None, False),
+        ("held", "source_deleted", None, None, True),
+        ("deleted", None, None, None, True),
+        ("active", None, "c", "q", True),
+    ],
+    ids=[
+        "active-without-claim",
+        "active-without-quote",
+        "active-without-either",
+        "quote-lost-without-body",
+        "source-deleted-without-body",
+        "deleted-without-body",
+        "active-with-body",
+    ],
+)
+def test_only_deleted_and_source_deleted_revisions_lack_a_body(
+    fresh_db: DbUnderTest,
+    status: str,
+    hold_reason: str | None,
+    claim_text: str | None,
+    quote_text: str | None,
+    allowed: bool,
+) -> None:
+    insert = (
+        "INSERT INTO knowledge_revisions (knowledge_id, rev_no, org_id, scope_type, owner_id, claim_text, quote_text,"
+        " quote_norm_hmac, status, hold_reason, from_release_id) VALUES (1, 1, 'o', 'org', '*', %s, %s, '\\x00', %s, %s, %s)"
+    )
+    with psycopg.connect(fresh_db.migrator_url) as conn:
+        row = conn.execute(
+            "INSERT INTO releases (org_id, release_seq, release_action, decided_by)"
+            " VALUES ('o', 0, 'init', 'engine') RETURNING release_id"
+        ).fetchone()
+        assert row is not None
+        values = (claim_text, quote_text, status, hold_reason, row[0])
+        if allowed:
+            conn.execute(insert, values)
+        else:
+            with pytest.raises(errors.CheckViolation):
+                conn.execute(insert, values)
