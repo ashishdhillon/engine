@@ -28,6 +28,7 @@ REGISTRY: tuple[Entry, ...] = (
                 "infra/postgres/pool.py",
                 "adapters/cli.py",
                 "adapters/mcp/server.py",
+                "infra/upstage/embedder.py",
                 "infra/upstage/llm_client.py",
                 "infra/upstage/pricing.py",
             }

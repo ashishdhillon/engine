@@ -281,3 +281,34 @@ class LlmSettings:
         except ValueError:
             raise ValueError(f"{LLM_BUDGET_ENV} must be a finite number >= 0, got {raw!r}") from None
         return cls(api_key=key, budget_usd=budget)
+
+
+# The provider takes at most this many inputs in one embeddings request.
+EMBED_MAX_BATCH = 100
+
+
+@dataclass(frozen=True)
+class EmbedSettings:
+    """The Upstage API key, the two embedding models, the endpoint, the inputs per request and the request timeout.
+
+    Only the key is read from the environment, the same one as LlmSettings. The models are not settings a deployment
+    should change: the stored vectors belong to the passage model, so moving to another model needs a migration.
+    The cost cap and the concurrency limits are the LLM's: the embedder shares its BudgetGuard and CallSlots.
+    """
+
+    api_key: str = field(repr=False)
+    passage_model: str = "solar-embedding-2-passage"
+    query_model: str = "solar-embedding-2-query"
+    base_url: str = "https://api.upstage.ai/v1"
+    batch_size: int = EMBED_MAX_BATCH
+    timeout: float = 30.0  # seconds per request
+
+    def __post_init__(self) -> None:
+        if problem := llm_api_key_problem(self.api_key):
+            raise ValueError(f"the embedding API key {problem}: check {LLM_KEY_ENV}")
+        if not 1 <= self.batch_size <= EMBED_MAX_BATCH:
+            raise ValueError(f"batch_size must be within 1..{EMBED_MAX_BATCH}, got {self.batch_size}")
+
+    @classmethod
+    def from_env(cls) -> EmbedSettings:
+        return cls(api_key=os.environ.get(LLM_KEY_ENV, "").strip())  # secret files often end with a newline

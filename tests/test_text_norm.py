@@ -21,6 +21,7 @@ from dure_mem.domain.text_norm import (
     diff_hash_matches,
     diff_hash_text,
     diff_hmac,
+    embed_text_hmac,
     fold_whitespace,
     jcs,
     nfc,
@@ -682,3 +683,31 @@ def test_a_short_digest_matches_nothing_even_its_own_text(digest: bytes, present
 )
 def test_diff_hash_does_not_match_anything_else(presented: str) -> None:
     assert diff_hash_matches(DIGEST, presented) is False
+
+
+EMBED_KEY = b"test-embed-key"
+EMBED_TEXT = "배포는 금요일에 하지 않는다."
+# openssl dgst -sha256 -hmac test-embed-key over 51 bytes: the 10 of "dure.embed", a zero byte and the 40 UTF-8
+# bytes of EMBED_TEXT.
+EMBED_DIGEST = "db157888a72faf60579a0836ca10582e82fbeb1a4e6487df82e071de06079dde"
+
+
+def test_embed_text_hmac_of_a_known_text() -> None:
+    assert embed_text_hmac(EMBED_KEY, EMBED_TEXT).hex() == EMBED_DIGEST
+
+
+def test_embed_text_hmac_is_the_same_for_a_decomposed_copy() -> None:
+    assert embed_text_hmac(EMBED_KEY, unicodedata.normalize("NFD", EMBED_TEXT)).hex() == EMBED_DIGEST
+
+
+def test_embed_text_hmac_keeps_whitespace_because_the_model_sees_it() -> None:
+    assert embed_text_hmac(EMBED_KEY, "a  b") != embed_text_hmac(EMBED_KEY, "a b")
+
+
+def test_embed_text_hmac_refuses_an_empty_key() -> None:
+    with pytest.raises(ValueError, match="the HMAC key is empty"):
+        _ = embed_text_hmac(b"", EMBED_TEXT)
+
+
+def test_a_cached_text_and_a_record_of_the_same_bytes_get_different_digests_under_one_key() -> None:
+    assert embed_text_hmac(EMBED_KEY, EMBED_TEXT) != content_hmac(EMBED_KEY, EMBED_TEXT)

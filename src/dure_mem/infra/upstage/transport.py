@@ -1,7 +1,7 @@
-"""The HTTP side of a Solar call: the POST, the waits after a 429, and what the send came to.
+"""The HTTP side of an Upstage call: the POST, the waits after a 429, and what the send came to.
 
 send() classifies the outcome (never arrived, lost after sending, rate limited, an error status, an unreadable 200, an
-answer); the caller decides what each one costs.
+answer); the caller passes the reader for its endpoint's 200 body and decides what each outcome costs.
 """
 
 from __future__ import annotations
@@ -140,14 +140,14 @@ class ErrorStatus:
 
 @dataclass(frozen=True)
 class Unreadable:
-    """A 200 whose chat completion envelope cannot be read. It was still paid for."""
+    """A 200 whose envelope cannot be read. It was still paid for."""
 
     problem: str
 
 
 @dataclass(frozen=True)
 class Answered:
-    """A 200 with a readable envelope."""
+    """A 200 with a readable chat completion envelope."""
 
     content: str
     finish_reason: object
@@ -155,18 +155,26 @@ class Answered:
     usage: Usage | None  # None when the response has no usable usage block
 
 
-type Outcome = NeverSent | SentAndLost | RateLimited | ErrorStatus | Unreadable | Answered
+# T is what the endpoint's reader makes of a readable 200, such as Answered for a chat completion.
+type Outcome[T] = NeverSent | SentAndLost | RateLimited | ErrorStatus | Unreadable | T
 
 
-def send(post: Callable[[], HttpResponse], *, sleep: Callable[[float], None], clock: Callable[[], datetime]) -> Outcome:
-    """Sends a chat completion request with post, retrying a 429 up to MAX_RETRIES times, and says what it came to."""
+def send[T](
+    post: Callable[[], HttpResponse],
+    *,
+    read: Callable[[bytes], T | Unreadable],
+    sleep: Callable[[float], None],
+    clock: Callable[[], datetime],
+) -> Outcome[T]:
+    """Sends a request with post, retrying a 429 up to MAX_RETRIES times, and says what it came to. read turns the
+    body of a 200 into the endpoint's answer, or Unreadable."""
     try:
         resp = _post_until_not_limited(post, sleep, clock)
     except (OSError, http.client.HTTPException) as e:
         return NeverSent(e) if _never_sent(e) else SentAndLost(e)
     match resp.status:
         case HTTPStatus.OK:
-            return _read_200(resp.body)
+            return read(resp.body)
         case HTTPStatus.TOO_MANY_REQUESTS:
             return RateLimited()
         case status:
@@ -186,7 +194,8 @@ def _post_until_not_limited(
     return resp
 
 
-def _read_200(body: bytes) -> Answered | Unreadable:
+def read_chat_200(body: bytes) -> Answered | Unreadable:
+    """The reader for a chat completion's 200 body."""
     try:
         out = json.loads(body)
     except ValueError as e:

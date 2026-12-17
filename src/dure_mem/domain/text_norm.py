@@ -1,5 +1,5 @@
-"""Text rules that fix the bytes the engine hashes: NFC text, the form quotes are compared in, the content and
-quote digests, RFC 8785 canonical JSON and diff_hash.
+"""Text rules that fix the bytes the engine hashes: NFC text, the form quotes are compared in, the content,
+quote and embed-cache digests, RFC 8785 canonical JSON and diff_hash.
 
 NFC follows the Unicode data of the running Python. The package supports one Python minor, 3.14, so every digest
 is taken with Unicode 16.0. Another minor brings other Unicode data: text whose code points both versions have
@@ -38,6 +38,7 @@ _AS_SPACE = MappingProxyType(dict.fromkeys(_WHITE_SPACE, " "))
 # its own key, and canonical JSON never starts with the letter these labels start with.
 _CONTENT_LABEL = b"dure.content\x00"
 _QUOTE_LABEL = b"dure.quote\x00"
+_EMBED_LABEL = b"dure.embed\x00"
 
 
 class SurrogateError(ValueError):
@@ -197,6 +198,15 @@ def content_hmac(key: bytes, text: str) -> bytes:
 def quote_norm_hmac(key: bytes, quote: str) -> bytes:
     """The 32 bytes a quote is suppressed by: HMAC-SHA256 over the quote label and quote_norm(quote) in UTF-8."""
     return _keyed_hash(key, _QUOTE_LABEL + quote_norm(quote).encode())
+
+
+def embed_text_hmac(key: bytes, text: str) -> bytes:
+    """The 32 bytes embed_cache finds a vector by, so the cache never holds the text: HMAC-SHA256 over the embed label
+    and the text's NFC form in UTF-8.
+
+    The text is the exact input sent to the embedder. Whitespace is not folded, since the model sees it too.
+    """
+    return _keyed_hash(key, _EMBED_LABEL + nfc(text).encode())
 
 
 def diff_hmac(key: bytes, payload: JsonValue) -> bytes:

@@ -3,7 +3,6 @@
 import errno
 import hmac
 import http.client
-import http.server
 import io
 import json
 import logging
@@ -17,7 +16,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from email.message import Message
-from typing import cast, override
+from typing import cast
 
 import pytest
 
@@ -41,6 +40,7 @@ from dure_mem.ports.llm import (
     RationaleCode,
     Verdict,
 )
+from tests.redirect_servers import RedirectServers, serving_redirects
 from tests.untyped import JsonObject, json_list, json_object
 
 SCOPE = ScopeRef("org-1", "team", "team-a")
@@ -1042,48 +1042,10 @@ def test_the_urllib_transport_closes_an_error_response(monkeypatch: pytest.Monke
 # Redirects, against local servers
 
 
-@dataclass
-class RedirectServers:
-    api_port: int
-    seen_elsewhere: list[str | None]
-
-
 @pytest.fixture(params=[301, 302, 303, 307, 308])
 def redirecting_api(request: pytest.FixtureRequest) -> Iterator[RedirectServers]:
-    code: int = request.param
-    seen: list[str | None] = []
-
-    class Elsewhere(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            seen.append(self.headers.get("Authorization"))
-            self.send_response(200)
-            self.end_headers()
-
-        do_POST = do_GET
-
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    other = http.server.HTTPServer(("127.0.0.1", 0), Elsewhere)
-
-    class Api(http.server.BaseHTTPRequestHandler):
-        def do_POST(self) -> None:
-            self.send_response(code)
-            self.send_header("Location", f"http://127.0.0.1:{other.server_port}/v1/chat/completions")
-            self.end_headers()
-
-        @override
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-    api = http.server.HTTPServer(("127.0.0.1", 0), Api)
-    for server in (other, api):
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-    yield RedirectServers(api.server_port, seen)
-    for server in (other, api):
-        server.shutdown()
-        server.server_close()
+    with serving_redirects(request.param) as servers:
+        yield servers
 
 
 def test_redirect_is_not_followed_so_the_key_stays_on_base_url(redirecting_api: RedirectServers):

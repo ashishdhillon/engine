@@ -17,15 +17,15 @@ import json
 import logging
 import threading
 import time
-from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 
 from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage.answers import content_object, extract_result, judge_result
+from dure_mem.infra.upstage.ledger_write import PendingRow, ledger_after
 from dure_mem.infra.upstage.pricing import (
     BudgetGuard,
     PriceBand,
@@ -47,6 +47,7 @@ from dure_mem.infra.upstage.transport import (
     SentAndLost,
     Transport,
     Unreadable,
+    read_chat_200,
     send,
     urllib_transport,
 )
@@ -90,18 +91,12 @@ class _Request:
         return cost_usd(self.band, self.reservation)
 
 
-@dataclass
-class _PendingRow:
-    """The one ledger row a call may produce, held until SolarLlm._ledger_after writes it."""
-
-    row: LedgerRow | None = None
-
-
 class ModelIdWarnings:
     """Logs once per model id when an answer comes from a model other than the pinned one."""
 
-    def __init__(self, pinned: str) -> None:
+    def __init__(self, pinned: str, client: str = "LLM") -> None:
         self._pinned = pinned
+        self._client = client
         self._lock = threading.Lock()
         self._seen: set[str] = set()
 
@@ -112,7 +107,7 @@ class ModelIdWarnings:
             first = model_id not in self._seen
             self._seen.add(model_id)
         if first:
-            log.warning("LLM answered with model %s, not the pinned %s", model_id, self._pinned)
+            log.warning("%s answered with model %s, not the pinned %s", self._client, model_id, self._pinned)
 
 
 class SolarLlm:
@@ -131,20 +126,28 @@ class SolarLlm:
         transport: Transport = urllib_transport,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Callable[[float], None] = time.sleep,
+        budget: BudgetGuard | None = None,
+        slots: CallSlots | None = None,
     ) -> None:
+        """budget and slots are passed when another client, such as the embedder, uses the same API key, so the cap
+        and the per-key limit count both clients' calls. When None, they are built from settings."""
         now = clock()
         if now.tzinfo is None:
             raise ValueError("clock must return a timezone-aware datetime")
         _ = price_at(now)  # a price table with a gap fails here, at startup, not on the first call
         self._settings = settings
         self._url = settings.base_url.rstrip("/") + "/chat/completions"
-        self._budget = BudgetGuard(settings.budget_usd)
+        self._budget = BudgetGuard(settings.budget_usd) if budget is None else budget
         self._prompt_hmac = prompt_hmac  # keyed hash of the request body, so the prompt itself is never stored
         self._ledger = ledger
         self._transport = transport
         self._clock = clock
         self._sleep = sleep
-        self._slots = CallSlots(per_org=settings.max_concurrent_per_org, per_key=settings.max_concurrent_per_key)
+        self._slots = (
+            CallSlots(per_org=settings.max_concurrent_per_org, per_key=settings.max_concurrent_per_key)
+            if slots is None
+            else slots
+        )
         self._model_id_warnings = ModelIdWarnings(PINNED_MODEL_ID)
 
     @property
@@ -196,40 +199,18 @@ class SolarLlm:
         # written, so a slow sink holds no slot. The slots come before the reservation: a call queued behind its own
         # org's 429s, or waiting for a free key slot, holds no reservation that could push another call over the cap.
         with (
-            self._ledger_after() as pending,
+            ledger_after(self._ledger, "LLM") as pending,
             self._slots.hold(scope.org_id),
             self._budget.reserve(request.reservation_usd) as held,
         ):
-            outcome = send(self._post(request.body), sleep=self._sleep, clock=self._clock)
+            outcome = send(self._post(request.body), read=read_chat_200, sleep=self._sleep, clock=self._clock)
             answer, meta = self._bill(request, held, pending, outcome)
         if answer.finish_reason == "length":
             raise LlmUnavailableError("invalid_response", f"output truncated at max_tokens={self._settings.max_tokens}")
         return content_object(answer.content), meta
 
-    @contextmanager
-    def _ledger_after(self) -> Generator[_PendingRow]:
-        """Writes the call's ledger row, if it has one, once the block exits, also when it exits by an error.
-
-        A sink that raises is logged and does not replace the call's answer or its LlmUnavailableError.
-        """
-        pending = _PendingRow()
-        try:
-            yield pending
-        finally:
-            if pending.row is not None:
-                self._write_ledger(pending.row)
-
-    def _write_ledger(self, row: LedgerRow) -> None:
-        try:
-            self._ledger(row)
-        except Exception as e:  # noqa: BLE001 - any sink failure; only its class name is logged
-            # The call is paid and already counted in the budget. Raising would drop a paid answer, invite a
-            # second paid retry, and replace LlmUnavailableError, the one failure the port promises.
-            # Only the class name is logged: a database error can repeat the failing row, HMAC included.
-            log.error("LLM ledger write failed: %s (%s)", replace(row, prompt_hmac=b""), type(e).__name__)
-
     def _bill(
-        self, request: _Request, held: Reservation, pending: _PendingRow, outcome: Outcome
+        self, request: _Request, held: Reservation, pending: PendingRow, outcome: Outcome[Answered]
     ) -> tuple[Answered, LlmCallMeta]:
         """Charges what the outcome may have cost, and raises for every outcome but an answer."""
         match outcome:

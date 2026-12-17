@@ -1,0 +1,472 @@
+"""The Solar embedding adapter and the hash fake, with a scripted transport (no network, no waiting)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import math
+import re
+import urllib.error
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import cast
+
+import pytest
+
+from dure_mem.config import EmbedSettings, LlmSettings
+from dure_mem.domain.models import ScopeRef
+from dure_mem.errors import LlmUnavailableError
+from dure_mem.infra.hash_embedder import HashEmbedder, hash_vector
+from dure_mem.infra.upstage.embedder import SolarEmbedder
+from dure_mem.infra.upstage.llm_client import SolarLlm, hmac_sha256
+from dure_mem.infra.upstage.pricing import BudgetGuard
+from dure_mem.infra.upstage.slots import CallSlots
+from dure_mem.infra.upstage.transport import HttpResponse
+from dure_mem.ports.embedder import EMBEDDING_DIM, EmbedderPort, Vector
+from dure_mem.ports.ledger import LedgerRow
+from tests.db import SQL_DIR
+from tests.redirect_servers import RedirectServers, serving_redirects
+
+SCOPE = ScopeRef("org-1", "team", "team-a")
+NOW = datetime(2026, 12, 17, 3, 0, tzinfo=UTC)
+PROMPT_HMAC = hmac_sha256(b"test-hmac-key")
+PASSAGE = "solar-embedding-2-passage"
+QUERY = "solar-embedding-2-query"
+
+
+def unit(slot: int) -> list[float]:
+    """A vector of EMBEDDING_DIM values with 1.0 at slot, so each input's vector is easy to tell apart."""
+    values = [0.0] * EMBEDDING_DIM
+    values[slot] = 1.0
+    return values
+
+
+def ok(
+    vectors: Sequence[object],
+    *,
+    indexes: Sequence[int] | None = None,
+    model: object = PASSAGE,
+    usage: object = None,
+    raw: Mapping[str, object] | None = None,
+) -> HttpResponse:
+    """A 200 answer. indexes default to the vectors' places; usage=None leaves the usage block out."""
+    if raw is None:
+        order = range(len(vectors)) if indexes is None else indexes
+        out: dict[str, object] = {
+            "object": "list",
+            "data": [{"object": "embedding", "index": i, "embedding": v} for i, v in zip(order, vectors, strict=True)],
+        }
+        if model is not None:
+            out["model"] = model
+        if usage is not None:
+            out["usage"] = usage
+    else:
+        out = dict(raw)
+    return HttpResponse(200, {}, json.dumps(out).encode())
+
+
+@dataclass(frozen=True)
+class Sent:
+    url: str
+    headers: dict[str, str]
+    body: dict[str, object]
+    raw: bytes
+
+
+class Script:
+    """Transport that answers from a list, or from a function of the request, and keeps what it was sent."""
+
+    def __init__(self, *responses: HttpResponse | Exception | Callable[[dict[str, object]], HttpResponse]) -> None:
+        self.responses = list(responses)
+        self.sent: list[Sent] = []
+
+    def __call__(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        request = json.loads(body)
+        self.sent.append(Sent(url, dict(headers), request, body))
+        r = self.responses.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r if isinstance(r, HttpResponse) else r(request)
+
+
+def echo(request: dict[str, object]) -> HttpResponse:
+    """Answers every input with unit(n), where n is the input's number in its text."""
+    texts = inputs(request)
+    return ok([unit(int(t.split()[-1])) for t in texts], model=request["model"], usage={"prompt_tokens": len(texts)})
+
+
+def inputs(request: dict[str, object]) -> list[str]:
+    return cast("list[str]", request["input"])
+
+
+def embedder(
+    script: Script,
+    *,
+    cap: float | None = 1.0,
+    budget: BudgetGuard | None = None,
+    base_url: str = "https://api.upstage.ai/v1",
+    batch_size: int = 100,
+) -> tuple[SolarEmbedder, list[LedgerRow], list[float]]:
+    rows: list[LedgerRow] = []
+    sleeps: list[float] = []
+    solar = SolarEmbedder(
+        EmbedSettings("test-key", base_url=base_url, batch_size=batch_size),
+        budget=BudgetGuard(cap) if budget is None else budget,
+        slots=CallSlots(per_org=4, per_key=8),
+        prompt_hmac=PROMPT_HMAC,
+        ledger=rows.append,
+        transport=script,
+        clock=lambda: NOW,
+        sleep=sleeps.append,
+    )
+    return solar, rows, sleeps
+
+
+# The port's promises, for both implementations
+
+
+def solar_for_contract() -> EmbedderPort:
+    return embedder(Script(*[echo] * 10))[0]
+
+
+@pytest.fixture(params=[HashEmbedder, solar_for_contract], ids=["hash", "solar"])
+def port(request: pytest.FixtureRequest) -> EmbedderPort:
+    make: Callable[[], EmbedderPort] = request.param
+    return make()
+
+
+def is_valid(vector: Vector) -> bool:
+    return len(vector) == EMBEDDING_DIM and all(math.isfinite(v) for v in vector)
+
+
+def test_passages_come_back_one_valid_vector_per_text_in_order(port: EmbedderPort):
+    texts = ["claim 3", "claim 1", "claim 2"]
+    vectors, _ = port.embed_passages(texts, scope=SCOPE)
+    assert len(vectors) == 3
+    assert all(is_valid(v) for v in vectors)
+    assert vectors == [port.embed_passages([t], scope=SCOPE)[0][0] for t in texts]
+
+
+def test_an_empty_list_gives_no_vectors(port: EmbedderPort):
+    vectors, meta = port.embed_passages([], scope=SCOPE)
+    assert vectors == []
+    assert (meta.input_tokens, meta.estimated_usd) == (0, 0.0)
+
+
+def test_a_query_gives_one_valid_vector(port: EmbedderPort):
+    vector, _ = port.embed_query("query 5", scope=SCOPE)
+    assert is_valid(vector)
+
+
+def test_every_vector_column_in_the_schema_has_the_port_width():
+    widths = {
+        int(n)
+        for path in sorted(SQL_DIR.glob("*.sql"))
+        for n in re.findall(r"\bvector\((\d+)\)", path.read_text(encoding="utf-8"))
+    }
+    assert widths == {EMBEDDING_DIM}
+
+
+# HashEmbedder
+
+
+def test_hash_vector_is_the_same_for_the_same_text_and_has_length_one():
+    first = hash_vector("배포는 금요일에 하지 않는다")
+    assert first == hash_vector("배포는 금요일에 하지 않는다")
+    assert math.isclose(math.sqrt(sum(v * v for v in first)), 1.0)
+
+
+def test_hash_vectors_of_texts_sharing_terms_are_closer_than_of_texts_sharing_none():
+    def cosine(a: str, b: str) -> float:
+        return sum(x * y for x, y in zip(hash_vector(a), hash_vector(b), strict=True))
+
+    assert cosine("deploys freeze on fridays", "deploys freeze on thursdays") > cosine(
+        "deploys freeze on fridays", "lunch menu for tuesday"
+    )
+
+
+def test_hash_vector_of_a_text_without_terms_is_a_fixed_unit_vector():
+    assert hash_vector("") == hash_vector(" !? ") == tuple(unit(0))
+
+
+def test_hash_embedder_names_its_model_for_both_kinds():
+    fake = HashEmbedder()
+    assert (fake.passage_model, fake.query_model) == ("hash-1024", "hash-1024")
+
+
+def test_hash_embedder_fails_like_the_real_port_when_told_to():
+    fake = HashEmbedder(fail_with="llm_rate_limited")
+    with pytest.raises(LlmUnavailableError) as e:
+        fake.embed_passages(["a"], scope=SCOPE)
+    assert e.value.reason == "llm_rate_limited"
+    assert fake.calls == [("passages", 1)]
+
+
+# Solar: requests
+
+
+def test_passages_and_queries_go_to_their_own_model_at_the_embeddings_endpoint():
+    script = Script(ok([unit(0)]), ok([unit(1)], model=QUERY))
+    solar, _, _ = embedder(script, base_url="https://api.example.test/v1/")
+    solar.embed_passages(["a passage"], scope=SCOPE)
+    solar.embed_query("a query", scope=SCOPE)
+    assert [s.url for s in script.sent] == ["https://api.example.test/v1/embeddings"] * 2
+    assert [s.body for s in script.sent] == [
+        {"model": PASSAGE, "input": ["a passage"]},
+        {"model": QUERY, "input": ["a query"]},
+    ]
+    assert script.sent[0].headers["Authorization"] == "Bearer test-key"
+
+
+def test_more_inputs_than_a_batch_are_sent_in_batches_with_one_ledger_row_each():
+    script = Script(echo, echo)
+    solar, rows, _ = embedder(script)
+    texts = [f"text {i}" for i in range(101)]
+    vectors, meta = solar.embed_passages(texts, scope=SCOPE, record_id=42)
+    assert [len(inputs(s.body)) for s in script.sent] == [100, 1]
+    assert vectors == [tuple(unit(i)) for i in range(101)]
+    assert [(r.purpose, r.record_id, r.input_tokens, r.output_tokens) for r in rows] == [
+        ("embed", 42, 100, 0),
+        ("embed", 42, 1, 0),
+    ]
+    assert meta.input_tokens == 101
+    assert meta.estimated_usd == rows[0].estimated_usd + rows[1].estimated_usd
+
+
+def test_the_batch_size_setting_is_followed():
+    script = Script(echo, echo, echo)
+    solar, _, _ = embedder(script, batch_size=2)
+    solar.embed_passages([f"text {i}" for i in range(5)], scope=SCOPE)
+    assert [len(inputs(s.body)) for s in script.sent] == [2, 2, 1]
+
+
+# Solar: answers
+
+
+def test_vectors_are_put_in_input_order_by_their_index():
+    solar, _, _ = embedder(Script(ok([unit(2), unit(0), unit(1)], indexes=[2, 0, 1])))
+    vectors, _ = solar.embed_passages(["a", "b", "c"], scope=SCOPE)
+    assert vectors == [tuple(unit(0)), tuple(unit(1)), tuple(unit(2))]
+
+
+def test_the_ledger_row_records_the_reported_tokens_and_their_cost():
+    solar, rows, _ = embedder(Script(ok([unit(0)], usage={"prompt_tokens": 1000, "total_tokens": 1000})))
+    _, meta = solar.embed_passages(["a passage"], scope=SCOPE, record_id=7)
+    (row,) = rows
+    assert row == LedgerRow(
+        org_id="org-1",
+        scope_type="team",
+        owner_id="team-a",
+        record_id=7,
+        model=PASSAGE,
+        purpose="embed",
+        input_tokens=1000,
+        output_tokens=0,
+        cached_tokens=0,
+        estimated_usd=0.00002,
+        usd_is_estimate=False,
+        price_table_id="solar-embedding-2/list",
+        prompt_hmac=PROMPT_HMAC(b'{"model": "solar-embedding-2-passage", "input": ["a passage"]}'),
+    )
+    assert (meta.model, meta.input_tokens, meta.estimated_usd) == (PASSAGE, 1000, 0.00002)
+
+
+def test_without_a_usage_block_the_cost_is_estimated_from_the_request_length():
+    solar, rows, _ = embedder(Script(ok([unit(0)])))
+    solar.embed_passages(["a passage"], scope=SCOPE)
+    (row,) = rows
+    # One token per character of '{"model": "solar-embedding-2-passage", "input": ["a passage"]}'.
+    assert (row.input_tokens, row.usd_is_estimate) == (62, True)
+
+
+def test_an_answer_from_another_model_is_recorded_under_that_model_and_warned_once(caplog: pytest.LogCaptureFixture):
+    other = "solar-embedding-2-passage-251201"
+    script = Script(ok([unit(0)], model=other), ok([unit(0)], model=other))
+    solar, rows, _ = embedder(script)
+    with caplog.at_level(logging.WARNING):
+        solar.embed_passages(["a"], scope=SCOPE)
+        _, meta = solar.embed_passages(["b"], scope=SCOPE)
+    assert [r.model for r in rows] == [other] * 2
+    assert meta.model == other
+    assert [r.getMessage() for r in caplog.records if other in r.getMessage()] == [
+        f"Embedder answered with model {other}, not the pinned {PASSAGE}"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("response", "problem"),
+    [
+        (HttpResponse(200, {}, b"not json"), "envelope:"),
+        (ok([], raw={"object": "list"}), "envelope: no data list"),
+        (ok([unit(0)]), "1 embeddings for 2 inputs"),
+        (ok([unit(0), unit(1)], indexes=[0, 0]), "an embedding without its own index within the inputs"),
+        (ok([unit(0), unit(1)], indexes=[0, 2]), "an embedding without its own index within the inputs"),
+        (ok([unit(0), [1.0] * (EMBEDDING_DIM - 1)]), "embedding 1 is not 1024 finite numbers"),
+        (ok([unit(0), [1.0] * (EMBEDDING_DIM + 1)]), "embedding 1 is not 1024 finite numbers"),
+        (ok([unit(0), [*unit(0)[:-1], "0.5"]]), "embedding 1 is not 1024 finite numbers"),
+        (ok([unit(0), [*unit(0)[:-1], True]]), "embedding 1 is not 1024 finite numbers"),
+    ],
+    ids=["not-json", "no-data", "count", "repeated-index", "index-out-of-range", "short", "long", "string", "bool"],
+)
+def test_an_unreadable_answer_fails_as_invalid_response_and_is_still_charged(response: HttpResponse, problem: str):
+    solar, rows, _ = embedder(Script(response))
+    with pytest.raises(LlmUnavailableError) as e:
+        solar.embed_passages(["a", "b"], scope=SCOPE)
+    assert e.value.reason == "invalid_response"
+    assert problem in str(e.value)
+    (row,) = rows
+    assert row.usd_is_estimate
+
+
+def test_a_nan_in_a_vector_is_unreadable():
+    body = b'{"data": [{"index": 0, "embedding": [NaN' + b", 0.0" * (EMBEDDING_DIM - 1) + b"]}]}"
+    solar, _, _ = embedder(Script(HttpResponse(200, {}, body)))
+    with pytest.raises(LlmUnavailableError) as e:
+        solar.embed_query("q", scope=SCOPE)
+    assert e.value.reason == "invalid_response"
+
+
+# Solar: failures
+
+
+def test_a_429_is_retried_and_then_answered():
+    script = Script(HttpResponse(429, {}, b""), ok([unit(0)], model=QUERY))
+    solar, rows, sleeps = embedder(script)
+    vector, _ = solar.embed_query("q", scope=SCOPE)
+    assert vector == tuple(unit(0))
+    assert sleeps == [1.0]
+    assert len(rows) == 1
+
+
+def test_429s_past_the_retries_fail_as_rate_limited_and_cost_nothing():
+    solar, rows, sleeps = embedder(Script(*[HttpResponse(429, {}, b"")] * 4))
+    with pytest.raises(LlmUnavailableError) as e:
+        solar.embed_query("q", scope=SCOPE)
+    assert e.value.reason == "llm_rate_limited"
+    assert sleeps == [1.0, 2.0, 4.0]
+    assert rows == []
+
+
+def test_an_error_status_fails_as_llm_error_and_costs_nothing():
+    solar, rows, _ = embedder(Script(HttpResponse(401, {}, b'{"error": "bad key"}')))
+    with pytest.raises(LlmUnavailableError) as e:
+        solar.embed_query("q", scope=SCOPE)
+    assert (e.value.reason, str(e.value)) == ("llm_error", "llm_error: HTTP 401")
+    assert rows == []
+
+
+def test_a_redirect_status_fails_as_llm_error():
+    """urllib_transport turns a 3xx into this response instead of following it; see the LLM's redirect test."""
+    solar, rows, _ = embedder(Script(HttpResponse(302, {"Location": "https://elsewhere.test/"}, b"")))
+    with pytest.raises(LlmUnavailableError) as e:
+        solar.embed_query("q", scope=SCOPE)
+    assert e.value.reason == "llm_error"
+    assert rows == []
+
+
+@pytest.fixture(params=[301, 302, 303, 307, 308])
+def redirecting_api(request: pytest.FixtureRequest) -> Iterator[RedirectServers]:
+    with serving_redirects(request.param) as servers:
+        yield servers
+
+
+def test_a_real_redirect_is_not_followed_so_the_key_stays_on_base_url(redirecting_api: RedirectServers):
+    """The real urllib transport, against local servers: a 3xx fails the call and the other host gets nothing."""
+    solar = SolarEmbedder(
+        EmbedSettings("test-key", base_url=f"http://127.0.0.1:{redirecting_api.api_port}/v1", timeout=5.0),
+        budget=BudgetGuard(1.0),
+        slots=CallSlots(per_org=1, per_key=1),
+        prompt_hmac=PROMPT_HMAC,
+    )
+    with pytest.raises(LlmUnavailableError) as e:
+        solar.embed_query("q", scope=SCOPE)
+    assert e.value.reason == "llm_error"
+    assert redirecting_api.seen_elsewhere == []
+
+
+def test_a_request_that_never_arrived_costs_nothing():
+    solar, rows, _ = embedder(Script(urllib.error.URLError(ConnectionRefusedError())))
+    with pytest.raises(LlmUnavailableError) as e:
+        solar.embed_query("q", scope=SCOPE)
+    assert e.value.reason == "llm_error"
+    assert rows == []
+    assert solar._budget.spent_usd == 0.0  # pyright: ignore[reportPrivateUsage]
+
+
+def test_a_request_lost_after_sending_is_charged_its_estimate():
+    solar, rows, _ = embedder(Script(ConnectionResetError()))
+    with pytest.raises(LlmUnavailableError) as e:
+        solar.embed_query("q", scope=SCOPE)
+    assert e.value.reason == "llm_error"
+    (row,) = rows
+    # One token per character of '{"model": "solar-embedding-2-query", "input": ["q"]}'.
+    assert (row.model, row.input_tokens, row.usd_is_estimate) == (QUERY, 52, True)
+
+
+def test_a_later_batch_failing_keeps_the_earlier_batch_paid_and_raises():
+    solar, rows, _ = embedder(Script(echo, HttpResponse(500, {}, b"")), batch_size=1)
+    with pytest.raises(LlmUnavailableError):
+        solar.embed_passages(["text 0", "text 1"], scope=SCOPE)
+    assert len(rows) == 1
+
+
+def test_a_failing_ledger_keeps_the_vectors_and_logs_the_row_without_the_hmac(caplog: pytest.LogCaptureFixture):
+    def failing_ledger(row: LedgerRow) -> None:
+        raise ConnectionError(row)
+
+    solar = SolarEmbedder(
+        EmbedSettings("test-key"),
+        budget=BudgetGuard(1.0),
+        slots=CallSlots(per_org=1, per_key=1),
+        prompt_hmac=PROMPT_HMAC,
+        ledger=failing_ledger,
+        transport=Script(ok([unit(0)], model=QUERY)),
+        clock=lambda: NOW,
+    )
+    with caplog.at_level(logging.ERROR):
+        vector, _ = solar.embed_query("q", scope=SCOPE)
+    assert vector == tuple(unit(0))
+    (record,) = [r for r in caplog.records if r.levelno == logging.ERROR]
+    logged = record.getMessage()
+    assert logged.startswith("Embedding ledger write failed: LedgerRow(org_id='org-1'")
+    assert "prompt_hmac=b''" in logged
+    assert logged.endswith("(ConnectionError)")
+
+
+# Solar: budget
+
+
+def test_the_budget_blocks_before_sending():
+    script = Script()
+    solar, rows, _ = embedder(script, cap=0.0)
+    with pytest.raises(LlmUnavailableError) as e:
+        solar.embed_query("q", scope=SCOPE)
+    assert e.value.reason == "budget_exceeded"
+    assert script.sent == []
+    assert rows == []
+
+
+def test_one_budget_counts_the_llm_and_the_embedder_together():
+    shared = BudgetGuard(1.0)
+    llm = SolarLlm(
+        LlmSettings("test-key", budget_usd=1.0),
+        prompt_hmac=PROMPT_HMAC,
+        budget=shared,
+        transport=Script(),
+        clock=lambda: NOW,
+    )
+    solar, _, _ = embedder(Script(ok([unit(0)], model=QUERY, usage={"prompt_tokens": 1000})), budget=shared)
+    solar.embed_query("q", scope=SCOPE)
+    assert llm.spent_usd == shared.spent_usd == 0.00002
+
+
+def test_a_clock_without_a_timezone_is_refused():
+    with pytest.raises(ValueError, match="timezone-aware"):
+        SolarEmbedder(
+            EmbedSettings("test-key"),
+            budget=BudgetGuard(1.0),
+            slots=CallSlots(per_org=1, per_key=1),
+            prompt_hmac=PROMPT_HMAC,
+            clock=lambda: datetime(2026, 12, 17),  # naive on purpose
+        )

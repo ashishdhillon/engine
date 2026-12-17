@@ -1,7 +1,7 @@
 """DbUrl parses a connection string once and shows it without the password. The settings objects hold one,
 and refuse an empty URL, however it was given, and one libpq may read differently from how it is written.
 LlmSettings refuses an empty or unsendable key and a budget that is not a finite non-negative number, and hides
-the key."""
+the key. EmbedSettings reads the same key and refuses a batch size the provider would not take."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from psycopg import conninfo
 from dure_mem.config import (
     DbSettings,
     DbUrl,
+    EmbedSettings,
     LlmSettings,
     OperatorSettings,
     llm_api_key_problem,
@@ -304,3 +305,26 @@ def test_llm_settings_refuse_an_org_concurrency_limit_below_one(limit: int) -> N
 def test_llm_settings_refuse_a_key_concurrency_limit_below_one(limit: int) -> None:
     with pytest.raises(ValueError, match="max_concurrent_per_key"):
         _ = LlmSettings(api_key="test-key", budget_usd=None, max_concurrent_per_key=limit)
+
+
+def test_embed_from_env_reads_the_llm_key_and_defaults_to_solar_embedding_2(llm_env: pytest.MonkeyPatch) -> None:
+    settings = EmbedSettings.from_env()
+    assert settings.api_key == "test-key"
+    assert (settings.passage_model, settings.query_model) == ("solar-embedding-2-passage", "solar-embedding-2-query")
+    assert settings.batch_size == 100
+
+
+def test_embed_settings_hide_the_key() -> None:
+    assert "test-key" not in repr(EmbedSettings(api_key="test-key"))
+
+
+@pytest.mark.parametrize("key", ["", "has space"])
+def test_embed_settings_refuse_a_key_that_cannot_be_sent_and_name_the_variable(key: str) -> None:
+    with pytest.raises(ValueError, match="UPSTAGE_API_KEY"):
+        EmbedSettings(api_key=key)
+
+
+@pytest.mark.parametrize("size", [0, 101])
+def test_embed_settings_refuse_a_batch_size_outside_what_the_provider_takes(size: int) -> None:
+    with pytest.raises(ValueError, match=f"batch_size must be within 1..100, got {size}"):
+        EmbedSettings(api_key="test-key", batch_size=size)

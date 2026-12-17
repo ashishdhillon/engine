@@ -1,4 +1,4 @@
-"""What a Solar call costs: the price bands, the token counts of a call and the in-process budget."""
+"""What an Upstage call costs: the price bands, the token counts of a call and the in-process budget."""
 
 from __future__ import annotations
 
@@ -36,8 +36,14 @@ PRICES: tuple[PriceBand, ...] = (
 )
 
 
-def price_at(at: datetime) -> PriceBand:
-    for band in PRICES:
+# The embedding models bill input tokens only, and query and passage at the same price.
+EMBED_PRICES: tuple[PriceBand, ...] = (PriceBand("solar-embedding-2/list", None, None, 0.02, 0.0, 0.0),)
+
+
+def price_at(at: datetime, prices: tuple[PriceBand, ...] | None = None) -> PriceBand:
+    """The band that covers at, from prices, or from the chat model's PRICES when prices is None. PRICES is read at
+    call time, not bound as a default, so a test that replaces it is seen."""
+    for band in PRICES if prices is None else prices:
         if (band.start is None or band.start <= at) and (band.end is None or at < band.end):
             return band
     raise LookupError(f"no price band covers {at.isoformat()}")
