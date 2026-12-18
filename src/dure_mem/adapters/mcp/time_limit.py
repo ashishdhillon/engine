@@ -1,12 +1,15 @@
-"""A time limit on each HTTP request, so a request cannot hold its connection and the proxy's slot without bound.
+"""A time limit on each HTTP request, so a caller does not wait, and hold its connection and the proxy's slot,
+without bound.
 
-The limit cancels the request's awaits. Work the request runs in a worker thread (the token store, the audit
-writer, sync tools) cannot be interrupted: the cancellation lands when that thread returns, and the database
-statement timeout and the LLM request timeout bound how long that is. The reverse proxy's read timeout, set above
-this limit, is the outer bound.
+The limit ends the wait, not the work:
+- An MCP tool runs in the MCP session's own task group, outside the request. At the limit the caller gets 504 at
+  once. An async tool is cancelled at its next await. A sync tool keeps running in its worker thread to its end,
+  holding its database connection, and what it writes still commits.
+- The bearer check runs inside the request, in a worker thread. A slow token lookup cannot be interrupted, so its
+  504 is sent when the lookup returns. The database statement timeout bounds that.
 
-Cancelling does not undo what already ran. A write committed before the limit stays committed even though the
-caller gets 504.
+So a 504 does not mean nothing happened. A client must not send a write again after a 504 without first reading
+whether the first one took effect.
 """
 
 import logging

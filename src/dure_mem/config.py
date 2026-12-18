@@ -243,8 +243,9 @@ class ServerSettings:
     loopback ones, and answers any other Host with 421 and any other Origin with 403. A request without an Origin
     header, as MCP clients outside a browser send it, is not checked for one.
 
-    max_request_body_bytes bounds the body of an MCP request (413 above it). request_time_limit_s bounds the time
-    from receiving a request to starting its response (504 after it).
+    max_request_body_bytes bounds the body of an MCP request (413 above it). request_time_limit_s bounds how long
+    a caller waits for a response to start (504 after it); it does not stop every kind of work the request started,
+    see adapters/mcp/time_limit.py.
     """
 
     host: str = "127.0.0.1"

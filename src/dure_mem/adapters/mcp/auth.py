@@ -23,6 +23,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import IssuedToken
+from dure_mem.errors import StoreUnavailableError
 from dure_mem.ports.tokens import TokenStore
 
 # Reasons go to this logger only; the caller always gets the same generic 401.
@@ -48,8 +49,9 @@ class TokenVerifier:
     def verify(self, authorization: Sequence[str]) -> CallerPrincipal:
         """authorization: every Authorization header value on the request. Raises AuthFailure.
 
-        Revocation and expiry are read from the store on every request, so a revoked token fails from the next
-        request on.
+        Revocation, expiry and the principal's role are read from the store on every request. A revoked token
+        fails from the next request on, and a token keeps only the scopes its principal's current role allows, so
+        a demotion takes the scopes above the new role's cap from the next request on, before anyone revokes it.
         """
         match = self.store.find_token(IssuedToken.digest_of(self._bearer_token(authorization)))
         if match is None:
@@ -69,7 +71,7 @@ class TokenVerifier:
             team_id=principal.team_id,
             role=principal.role,
             token_kind=row.kind,
-            scopes=row.scopes,
+            scopes=row.scopes - row.scopes_over_cap(principal.role),
         )
 
     @staticmethod
@@ -117,14 +119,25 @@ class BearerAuthMiddleware:
             except AuthFailure as e:
                 await self._reject(e, scope, receive, send)
                 return
-            except Exception:  # noqa: BLE001 - the store port names no failure class; any failure refuses the request
-                # The token store failed. The request is refused, and the traceback stays in the server log.
-                # The path is decoded client input, so %r keeps a newline in it from forging a log line.
-                security_log.exception("auth check failed: path=%r", scope["path"])
-                await JSONResponse({"error": "internal"}, status_code=500)(scope, receive, send)
+            except Exception as e:  # noqa: BLE001 - the store port names no failure class; any failure refuses the request
+                await self._store_failed(e, scope, receive, send)
                 return
             scope.setdefault("state", {})["caller"] = caller
         await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _store_failed(error: Exception, scope: Scope, receive: Receive, send: Send) -> None:
+        """The token store failed, so the request is refused. The path is decoded client input, so %r keeps a
+        newline in it from forging a log line."""
+        if isinstance(error, StoreUnavailableError) and error.retryable:
+            # No connection became free in time, as under a flood of requests: a busy server, not a bug, so a 503
+            # the client may retry and one warning line rather than a traceback.
+            security_log.warning("auth check unavailable: %s path=%r", error, scope["path"])
+            response = JSONResponse({"error": "unavailable"}, status_code=503)
+        else:
+            security_log.error("auth check failed: path=%r", scope["path"], exc_info=error)
+            response = JSONResponse({"error": "internal"}, status_code=500)
+        await response(scope, receive, send)
 
     @staticmethod
     async def _reject(failure: AuthFailure, scope: Scope, receive: Receive, send: Send) -> None:

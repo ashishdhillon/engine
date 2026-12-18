@@ -87,9 +87,9 @@ class TokenMatch:
 
 class TokenStore(Protocol):
     def find_token(self, token_hash: bytes) -> TokenMatch | None:
-        """The token with this digest and its principal, in one read, so the identity a request gets comes from
-        one consistent state of both tables and costs one round trip. Nothing is cached: a revocation or a role
-        change applies from the next request.
+        """The token with this digest and its principal, in one statement, so the identity a request gets comes
+        from one consistent state of both tables. Nothing is cached, so the verifier sees a revocation, and a role
+        change that narrows the token's scopes, from the next request on.
 
         PrincipalRecord checks the id rules and the role when it is built, so an implementation that reads a
         stored row breaking them gets a ValueError from the constructor. Nothing turns that into a refusal on

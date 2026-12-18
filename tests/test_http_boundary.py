@@ -16,16 +16,24 @@ from dure_mem.adapters.mcp.entry import READ, TOOL_RULES, DureMCPServer, tool_ca
 from dure_mem.adapters.mcp.server import MCP_PATH, create_app
 from dure_mem.adapters.mcp.time_limit import RequestTimeLimitMiddleware
 from dure_mem.config import ServerSettings
-from tests.auth_world import NOW, MemoryAudit, World
+from dure_mem.ports.tokens import TokenMatch
+from tests.auth_world import NOW, MemoryAudit, MemoryTokenStore, World
 from tests.mcp_http_client import HEADERS, INITIALIZE, post, rpc
 
 DEPLOYMENT = "mem.example.com"
 DEPLOYED = ServerSettings(allowed_hosts=(DEPLOYMENT,), allowed_origins=(f"https://{DEPLOYMENT}",))
 SLOW_TOOL_S = 5.0
+# A request that must succeed gets a limit well above its run time, so it does not fail on a loaded machine.
+TIME_LIMIT_S = 1.0
+# Runs past TIME_LIMIT_S, then records that it finished.
+OVERRUN_S = TIME_LIMIT_S + 0.5
 
 
-def boundary_mcp() -> DureMCPServer:
-    mcp = DureMCPServer(MemoryAudit(), {**TOOL_RULES, **dict.fromkeys(("whoami", "echo", "slow"), READ)})
+def boundary_mcp(finished: set[str] | None = None) -> DureMCPServer:
+    """finished: the names of the overrunning tools that ran to their end."""
+    done = set[str]() if finished is None else finished
+    tools = ("whoami", "echo", "slow", "sync_overrun", "async_overrun")
+    mcp = DureMCPServer(MemoryAudit(), {**TOOL_RULES, **dict.fromkeys(tools, READ)})
 
     @mcp.tool()
     def whoami(ctx: Context) -> dict[str, str]:
@@ -40,12 +48,25 @@ def boundary_mcp() -> DureMCPServer:
         await anyio.sleep(SLOW_TOOL_S)
         return {"done": "yes"}
 
+    @mcp.tool()
+    def sync_overrun(ctx: Context) -> dict[str, str]:
+        time.sleep(OVERRUN_S)
+        done.add("sync_overrun")
+        return {}
+
+    @mcp.tool()
+    async def async_overrun(ctx: Context) -> dict[str, str]:
+        await anyio.sleep(OVERRUN_S)
+        done.add("async_overrun")
+        return {}
+
     return mcp
 
 
-def serve(world: World, settings: ServerSettings) -> TestClient:
+def serve(world: World, settings: ServerSettings, finished: set[str] | None = None) -> TestClient:
     # The proxy forwards the deployment name as the Host header; TestClient sends the host of base_url.
-    return TestClient(create_app(world.verifier, boundary_mcp(), settings), base_url=f"https://{DEPLOYMENT}")
+    app = create_app(world.verifier, boundary_mcp(finished), settings)
+    return TestClient(app, base_url=f"https://{DEPLOYMENT}")
 
 
 @pytest.fixture
@@ -100,9 +121,6 @@ def test_the_body_limit_reaches_the_mcp_route(world: World, size: int, status: i
         assert client.post(MCP_PATH, content=echo_body(size), headers=headers).status_code == status
 
 
-TIME_LIMIT_S = 0.2
-
-
 @pytest.fixture
 def time_limited(world: World) -> Iterator[TestClient]:
     with serve(world, ServerSettings(allowed_hosts=(DEPLOYMENT,), request_time_limit_s=TIME_LIMIT_S)) as client:
@@ -127,8 +145,52 @@ def test_the_time_limit_is_logged_with_the_path(
     caplog.set_level(logging.WARNING, logger="dure_mem.http")
     _ = post(time_limited, rpc("tools/call", {"name": "slow", "arguments": {}}, 3), world.issue())
     assert [r.getMessage() for r in caplog.records if r.name == "dure_mem.http"] == [
-        "request time limit reached: limit_s=0.2 path='/mcp'"
+        "request time limit reached: limit_s=1.0 path='/mcp'"
     ]
+
+
+def call_overrunning(world: World, tool: str) -> tuple[int, set[str]]:
+    """Call tool under TIME_LIMIT_S and return the status and, once the tool's own run time has passed, which
+    overrunning tools finished."""
+    finished: set[str] = set()
+    with serve(world, ServerSettings(allowed_hosts=(DEPLOYMENT,), request_time_limit_s=TIME_LIMIT_S), finished) as c:
+        status = post(c, rpc("tools/call", {"name": tool, "arguments": {}}, 3), world.issue()).status_code
+        time.sleep(OVERRUN_S + 0.5)
+    return status, finished
+
+
+def test_a_sync_tool_keeps_running_after_the_504_and_its_effect_happens(world: World) -> None:
+    """The limit ends the wait, not the work: a sync tool runs in a worker thread of the MCP session, outside the
+    request's cancel scope, so a write it makes can still commit after the caller got 504."""
+    assert call_overrunning(world, "sync_overrun") == (504, {"sync_overrun"})
+
+
+def test_an_async_tool_is_cancelled_at_the_limit(world: World) -> None:
+    assert call_overrunning(world, "async_overrun") == (504, set())
+
+
+class SlowTokenStore:
+    """Takes LOOKUP_S for every lookup, like a token store waiting on the database."""
+
+    def __init__(self, inner: MemoryTokenStore) -> None:
+        self.inner: MemoryTokenStore = inner
+
+    def find_token(self, token_hash: bytes) -> TokenMatch | None:
+        time.sleep(LOOKUP_S)
+        return self.inner.find_token(token_hash)
+
+
+BEARER_LIMIT_S = 0.3
+LOOKUP_S = BEARER_LIMIT_S + 0.5
+
+
+def test_the_time_limit_wraps_the_bearer_check(world: World) -> None:
+    """A slow token lookup counts against the limit. The lookup runs in a worker thread, so the 504 comes when it
+    returns; with the limit inside the bearer check the same request would be served."""
+    world.verifier.store = SlowTokenStore(world.store)
+    settings = ServerSettings(allowed_hosts=(DEPLOYMENT,), request_time_limit_s=BEARER_LIMIT_S)
+    with serve(world, settings) as client:
+        assert post(client, INITIALIZE, world.issue()).status_code == 504
 
 
 def test_a_response_already_started_is_not_answered_twice() -> None:
@@ -160,7 +222,9 @@ def test_no_log_record_holds_token_text(world: World, caplog: pytest.LogCaptureF
     revoked = world.issue()
     world.store.revoke(world.token_id_of(revoked), NOW)
     forged = "dure_forged0123456789abcdefghijklmnopqrstuvwxyz"
-    settings = ServerSettings(allowed_hosts=(DEPLOYMENT,), max_request_body_bytes=BODY_LIMIT, request_time_limit_s=0.2)
+    settings = ServerSettings(
+        allowed_hosts=(DEPLOYMENT,), max_request_body_bytes=BODY_LIMIT, request_time_limit_s=TIME_LIMIT_S
+    )
     with serve(world, settings) as client:
         _ = post(client, INITIALIZE, valid)
         _ = post(client, rpc("tools/call", {"name": "whoami", "arguments": {}}, 3), valid)

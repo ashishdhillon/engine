@@ -8,6 +8,7 @@ from typing import LiteralString
 import psycopg
 import pytest
 
+from dure_mem.adapters.mcp.auth import TokenVerifier
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import IssuedToken
@@ -110,6 +111,21 @@ def test_a_revocation_applies_to_the_next_lookup(db: DbUnderTest, tokens: PgToke
     match = find(tokens, plaintext)
     assert match is not None
     assert match.token.revoked_at == REVOKED
+
+
+def test_a_demoted_principal_token_loses_the_scopes_above_the_new_cap(db: DbUnderTest, tokens: PgTokenStore) -> None:
+    _ = migrator(db, "UPDATE principals SET role = 'reviewer' WHERE org_id = 'acme' AND principal_id = 'bob'")
+    token = IssuedToken.new()
+    _ = migrator(
+        db,
+        "INSERT INTO api_tokens (token_id, token_hash, org_id, principal_id, kind, scopes, created_by)"
+        " VALUES ('tok-r', %s, 'acme', 'bob', 'human', '{memory:read,memory:decide}', 'dure_migrator')",
+        token.digest,
+    )
+    verifier = TokenVerifier(tokens)
+    assert verifier.verify([f"Bearer {token.plaintext}"]).scopes == {"memory:read", "memory:decide"}
+    _ = migrator(db, "UPDATE principals SET role = 'member' WHERE org_id = 'acme' AND principal_id = 'bob'")
+    assert verifier.verify([f"Bearer {token.plaintext}"]).scopes == {"memory:read"}
 
 
 def test_the_token_and_its_principal_are_read_in_one_statement(
