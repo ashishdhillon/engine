@@ -3,7 +3,7 @@
 import json
 import math
 from collections.abc import Iterator, Mapping
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 
@@ -153,23 +153,63 @@ def test_a_record_id_that_does_not_exist_is_refused_and_not_written(pool: Pool, 
     assert stored(fresh_db) == []
 
 
-def test_a_refused_row_does_not_reach_the_error_text(pool: Pool) -> None:
-    with pytest.raises(StoreError) as caught:
-        pg_ledger_sink(pool)(replace(ROW, input_tokens=-1))
+def test_a_refused_row_does_not_reach_the_error_text(pool: Pool, fresh_db: DbUnderTest) -> None:
+    refused = replace(ROW, input_tokens=-1)
+    # The driver's own message for this insert repeats the failing row, the start of the HMAC included, so the case
+    # is exercised.
+    placeholders = ", ".join(f"%({name})s" for name in COLUMNS.split(", "))
+    with psycopg.connect(fresh_db.app_url) as conn, pytest.raises(psycopg.errors.CheckViolation) as driver:
+        _ = conn.execute(f"INSERT INTO llm_usage_ledger ({COLUMNS}) VALUES ({placeholders})", asdict(refused))
+    assert HMAC_START in str(driver.value)
 
-    # The driver's own message repeats the failing row, the start of the HMAC included, so the case is exercised.
-    assert HMAC_START in str(caught.value.__context__)
+    with pytest.raises(StoreError) as caught:
+        pg_ledger_sink(pool)(refused)
+
     assert caught.value.sqlstate == "23514"  # check_violation
     assert HMAC_START not in str(caught.value)
 
 
-def test_a_refused_row_does_not_chain_the_driver_error(pool: Pool) -> None:
+def test_a_refused_row_keeps_the_driver_error_out_of_the_chain(pool: Pool) -> None:
     with pytest.raises(StoreError) as caught:
         pg_ledger_sink(pool)(replace(ROW, input_tokens=-1))
 
-    # A logged traceback shows only the cause chain that is not suppressed.
+    # A handler that walks the chain, such as an error reporter, finds no driver error and so no row.
     assert caught.value.__cause__ is None
-    assert caught.value.__suppress_context__ is True
+    assert caught.value.__context__ is None
+
+
+def test_a_connection_lost_during_the_commit_is_not_retryable(pool: Pool, fresh_db: DbUnderTest) -> None:
+    """The commit may have run before the loss, so the caller must not write the row again."""
+    # A deferred trigger runs at COMMIT; this one ends the session that is committing.
+    with psycopg.connect(fresh_db.migrator_url) as conn:
+        _ = conn.execute(
+            "CREATE FUNCTION end_my_session() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS"
+            " $$ BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL; END $$"
+        )
+        _ = conn.execute(
+            "CREATE CONSTRAINT TRIGGER lose_at_commit AFTER INSERT ON llm_usage_ledger"
+            " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION end_my_session()"
+        )
+
+    with pytest.raises(StoreUnavailableError) as caught:
+        pg_ledger_sink(pool)(ROW)
+
+    assert caught.value.retryable is False
+
+
+def test_no_free_connection_in_time_is_retryable(fresh_db: DbUnderTest) -> None:
+    """Nothing was sent, so the caller may write the row again."""
+    one = open_pool(fresh_db.app_url, replace(ONE_CONNECTION, checkout_timeout_s=0.3))
+    held = one.getconn()
+    try:
+        with pytest.raises(StoreUnavailableError) as caught:
+            pg_ledger_sink(one)(ROW)
+    finally:
+        one.putconn(held)
+        one.close()
+
+    assert caught.value.retryable is True
+    assert stored(fresh_db) == []
 
 
 def test_a_refused_row_leaves_the_connection_ready_for_the_next_row(fresh_db: DbUnderTest) -> None:

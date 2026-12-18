@@ -7,10 +7,12 @@ made for. It inserts and reads nothing back, so there is no scope filter to appl
 """
 
 import math
+from dataclasses import asdict
 
 import psycopg
 from psycopg import sql
 
+from dure_mem.errors import StoreError
 from dure_mem.infra.postgres.pool import Pool
 from dure_mem.infra.postgres.session import store_error
 from dure_mem.ports.ledger import LedgerRow, LedgerSink
@@ -36,36 +38,27 @@ def pg_ledger_sink(pool: Pool) -> LedgerSink:
     """
 
     def write(row: LedgerRow) -> None:
+        # Checked here and not in LedgerRow: a row that refused itself would fail inside the adapter, before the
+        # adapter's guard around the sink, and the answer the caller already paid for would be lost.
         if not math.isfinite(row.estimated_usd):
             raise ValueError(f"estimated_usd must be finite, got {row.estimated_usd!r}")
-        params = {
-            "org_id": row.org_id,
-            "scope_type": row.scope_type,
-            "owner_id": row.owner_id,
-            "record_id": row.record_id,
-            "model": row.model,
-            "purpose": row.purpose,
-            "input_tokens": row.input_tokens,
-            "output_tokens": row.output_tokens,
-            "cached_tokens": row.cached_tokens,
-            "estimated_usd": row.estimated_usd,
-            "usd_is_estimate": row.usd_is_estimate,
-            "price_table_id": row.price_table_id,
-            "prompt_hmac": row.prompt_hmac,
-        }
         try:
             conn = pool.getconn()
         except psycopg.Error as e:
             raise store_error(e, broken=False, writing=False) from e
+        error: StoreError | None = None
         try:
-            # transaction() commits when the block ends and rolls back when it raises, so the connection goes back
-            # to the pool idle either way.
+            # transaction() commits when the block ends and rolls back when it raises. putconn then gives an open
+            # connection back to the pool, idle, and discards a broken one.
             with conn.transaction():
-                _ = conn.execute(_INSERT, params)
+                _ = conn.execute(_INSERT, asdict(row))
         except psycopg.Error as e:
             # The driver's message can repeat the row, HMAC included; store_error keeps only its class and sqlstate.
-            raise store_error(e, broken=conn.broken, writing=True) from None
+            # The error is raised after the handler, so the driver error is not even its __context__.
+            error = store_error(e, broken=conn.broken, writing=True)
         finally:
             pool.putconn(conn)
+        if error is not None:
+            raise error
 
     return write
