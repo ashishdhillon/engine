@@ -1,10 +1,18 @@
-"""The 429 retry wait."""
+"""The 429 retry wait, and a 200 whose reader raises."""
 
+import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import pytest
 
-from dure_mem.infra.upstage.transport import backoff_seconds, retry_wait_seconds
+from dure_mem.infra.upstage.transport import (
+    HttpResponse,
+    Unreadable,
+    backoff_seconds,
+    retry_wait_seconds,
+    send,
+)
 
 NOW = datetime(2026, 12, 12, 3, 0, tzinfo=UTC)
 EPOCH = int(NOW.timestamp())
@@ -40,3 +48,39 @@ def test_the_wait_after_a_429_is_the_later_of_backoff_and_header_clamped_to_a_mi
     headers: dict[str, str], attempt: int, expected: float
 ):
     assert backoff_seconds(headers, attempt, NOW) == expected
+
+
+def _reader_quoting_the_body(body: bytes) -> object:
+    """A reader bug whose message quotes the body: int() of a body value."""
+    return int(body.decode())
+
+
+def _reader_with_a_typo(body: bytes) -> object:
+    """A reader bug that a body cannot cause: an attribute that does not exist."""
+    return getattr(body, "no_such_attribute")  # noqa: B009 - the missing attribute is the point
+
+
+@pytest.mark.parametrize(
+    ("reader", "error"),
+    [(_reader_quoting_the_body, "ValueError"), (_reader_with_a_typo, "AttributeError")],
+    ids=["value-error", "attribute-error"],
+)
+def test_a_reader_that_raises_gives_an_unreadable_answer_and_logs_where(
+    caplog: pytest.LogCaptureFixture, reader: Callable[[bytes], object], error: str
+):
+    with caplog.at_level(logging.ERROR, logger="dure_mem.infra.upstage.transport"):
+        outcome = send(
+            lambda: HttpResponse(200, {}, b"secret-text"),
+            read=reader,
+            sleep=lambda _: None,
+            clock=lambda: datetime(2026, 12, 20, tzinfo=UTC),
+        )
+
+    # Any exception, a reader's own bug included, is a paid 200 that could not be read; the log says where it was.
+    assert outcome == Unreadable(f"envelope: {error}")
+    (record,) = caplog.records
+    assert error in record.getMessage()
+    assert reader.__name__ in record.getMessage()
+    # The exception's message can quote the body; neither it nor a traceback reaches the log.
+    assert "secret-text" not in caplog.text
+    assert record.exc_info is None

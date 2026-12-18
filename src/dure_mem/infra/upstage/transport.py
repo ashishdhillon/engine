@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import math
 import socket
+import traceback
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -20,6 +22,8 @@ from http.client import HTTPMessage
 from typing import IO, Protocol, override
 
 from dure_mem.infra.upstage.pricing import Usage
+
+log = logging.getLogger(__name__)
 
 # A 429 is retried this many times after the first send, so a call sends at most four requests.
 MAX_RETRIES = 3
@@ -174,20 +178,35 @@ def send[T](
         return NeverSent(e) if _never_sent(e) else SentAndLost(e)
     match resp.status:
         case HTTPStatus.OK:
-            return _read(read, resp.body)
+            return _read_or_unreadable(read, resp.body)
         case HTTPStatus.TOO_MANY_REQUESTS:
             return RateLimited()
         case status:
             return ErrorStatus(status, resp.body)
 
 
-def _read[T](read: Callable[[bytes], T | Unreadable], body: bytes) -> T | Unreadable:
+def _read_or_unreadable[T](read: Callable[[bytes], T | Unreadable], body: bytes) -> T | Unreadable:
     """read(body), with any exception it raises turned into Unreadable, so a body no reader foresaw, such as JSON
-    nested deep enough to raise RecursionError, still fails as a paid, unreadable 200 and not past the port."""
+    nested deep enough to raise RecursionError, still fails as a paid, unreadable 200 and not past the port.
+
+    A bug in a reader lands here too and would look like a provider fault, so where the exception was raised is
+    logged at ERROR. Its message is not: it can quote the body, as int() does with a bad literal.
+    """
     try:
         return read(body)
     except Exception as e:  # noqa: BLE001 - any failure to read a paid 200 is an unreadable answer
+        log.error("A 200 reader raised %s at %s", type(e).__name__, _raised_at(e))
         return Unreadable(f"envelope: {type(e).__name__}")
+
+
+def _raised_at(e: BaseException) -> str:
+    """The innermost frames of e's traceback as file:line in function, without e's message or any local value."""
+    frames = traceback.extract_tb(e.__traceback__)[-_LOGGED_FRAMES:]
+    return " <- ".join(f"{f.filename.rsplit('/', 1)[-1]}:{f.lineno} in {f.name}" for f in reversed(frames))
+
+
+# A RecursionError's traceback is a thousand frames of the same function; the last few say where.
+_LOGGED_FRAMES = 3
 
 
 def _post_until_not_limited(
