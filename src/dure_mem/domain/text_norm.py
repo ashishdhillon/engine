@@ -204,7 +204,8 @@ def embed_text_hmac(key: bytes, text: str) -> bytes:
     """The 32 bytes embed_cache finds a vector by, so the cache never holds the text: HMAC-SHA256 over the embed label
     and the text's NFC form in UTF-8.
 
-    The text is the exact input sent to the embedder. Whitespace is not folded, since the model sees it too.
+    The text is the one the embedder sends as an input, inside its JSON request body. Whitespace is not folded, since
+    the model sees it too.
     """
     return _keyed_hash(key, _EMBED_LABEL + nfc(text).encode())
 

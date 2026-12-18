@@ -40,5 +40,6 @@ def _write(sink: LedgerSink, row: LedgerRow, client: str) -> None:
     except Exception as e:  # noqa: BLE001 - any sink failure; only its class name is logged
         # The call is paid and already counted in the budget. Raising would drop a paid answer, invite a
         # second paid retry, and replace LlmUnavailableError, the one failure the port promises.
-        # Only the class name is logged: a database error can repeat the failing row, HMAC included.
+        # The row is logged with its HMAC blanked, so the usage can be entered by hand. Of the error only the class
+        # name is logged: a database error's message can repeat the failing row, HMAC included.
         log.error("%s ledger write failed: %s (%s)", client, replace(row, prompt_hmac=b""), type(e).__name__)
