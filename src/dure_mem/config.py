@@ -218,13 +218,36 @@ REQUEST_TIME_LIMIT_ENV = "DURE_REQUEST_TIME_LIMIT_S"
 
 _MAX_PORT = 65535
 
-# A Host header value as a proxy forwards it: a lowercase name, IPv4 address or bracketed IPv6 address, with an
-# optional port. ":*" is the SDK's pattern for any port. Proxies such as nginx lowercase $host, and the SDK compares
-# exactly, so an upper-case entry could never match.
-_HOST_HEADER = r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*|\[[0-9a-f:.]+\])(?::(?:[0-9]+|\*))?"
-_ALLOWED_HOST = re.compile(_HOST_HEADER)
-# An Origin header has no path and no trailing slash. Only https: a team deployment is reached through TLS.
-_ALLOWED_ORIGIN = re.compile("https://" + _HOST_HEADER)
+# A lowercase name, IPv4 address or bracketed IPv6 address. nginx lowercases $host, and the SDK compares exactly,
+# so an upper-case entry could never match.
+_HOST = r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*|\[[0-9a-f:.]+\])"
+_ALLOWED_HOST = re.compile(_HOST)
+_HOST_WITH_PORT = re.compile(_HOST + r":[0-9]+")
+# An Origin header has no path and no trailing slash, and keeps a port other than 443. Only https: a team
+# deployment is reached through TLS.
+_ALLOWED_ORIGIN = re.compile("https://" + _HOST + r"(?::[0-9]+)?")
+# The SDK matches an entry ending in ":*" only when the header has a port after the colon, and does not check that
+# it is a number. A Host from nginx never has a port, and a browser leaves :443 out of Origin, so such an entry
+# would refuse the normal request.
+_ANY_PORT = ":*"
+
+
+def _allowed_host_problem(host: str) -> str | None:
+    if host.endswith(_ANY_PORT):
+        return "uses ':*', which matches only a Host header with a port, and the proxy forwards none"
+    if _HOST_WITH_PORT.fullmatch(host) is not None:
+        return "has a port, but the proxy forwards nginx's $host, which never has one"
+    if _ALLOWED_HOST.fullmatch(host) is None:
+        return "is not a lowercase host name or address"
+    return None
+
+
+def _allowed_origin_problem(origin: str) -> str | None:
+    if origin.endswith(_ANY_PORT):
+        return "uses ':*', which matches only an Origin header with a port, and a browser leaves :443 out"
+    if _ALLOWED_ORIGIN.fullmatch(origin) is None:
+        return "is not https://host or https://host:port"
+    return None
 
 
 @dataclass(frozen=True)
@@ -241,7 +264,9 @@ class ServerSettings:
     allowed_hosts and allowed_origins: the Host and Origin header values the proxy forwards, such as
     "mem.example.com" and "https://mem.example.com". When set, the MCP route accepts only these, in place of the
     loopback ones, and answers any other Host with 421 and any other Origin with 403. A request without an Origin
-    header, as MCP clients outside a browser send it, is not checked for one.
+    header, as MCP clients outside a browser send it, is not checked for one. A host takes no port, because nginx
+    forwards $host, which has none; an origin may name one, because a browser keeps a port other than 443 in
+    Origin. Neither takes ":*", which the SDK matches only when the header has a port.
 
     max_request_body_bytes bounds the body of an MCP request (413 above it). request_time_limit_s bounds how long
     a caller waits for a response to start (504 after it); it does not stop every kind of work the request started,
@@ -267,14 +292,14 @@ class ServerSettings:
         if not 1 <= self.port <= _MAX_PORT:
             problems.append(f"{PORT_ENV} must be between 1 and {_MAX_PORT}, got {self.port}")
         problems += [
-            f"{ALLOWED_HOSTS_ENV} entry {host!r} is not a lowercase host name or address with an optional port"
+            f"{ALLOWED_HOSTS_ENV} entry {host!r} {problem}"
             for host in self.allowed_hosts
-            if _ALLOWED_HOST.fullmatch(host) is None
+            if (problem := _allowed_host_problem(host)) is not None
         ]
         problems += [
-            f"{ALLOWED_ORIGINS_ENV} entry {origin!r} is not https://host or https://host:port"
+            f"{ALLOWED_ORIGINS_ENV} entry {origin!r} {problem}"
             for origin in self.allowed_origins
-            if _ALLOWED_ORIGIN.fullmatch(origin) is None
+            if (problem := _allowed_origin_problem(origin)) is not None
         ]
         if self.allowed_origins and not self.allowed_hosts:
             # Origins alone would turn the Host check on with no allowed host, and every request would get 421.

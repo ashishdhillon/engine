@@ -399,7 +399,7 @@ def test_server_settings_refuse_a_time_limit_that_is_not_finite_and_above_zero(l
         _ = ServerSettings(request_time_limit_s=limit)
 
 
-@pytest.mark.parametrize("host", ["mem.example.com", "mem.example.com:8443", "mem.example.com:*", "10.0.0.5", "[2001:db8::1]:443"])
+@pytest.mark.parametrize("host", ["mem.example.com", "10.0.0.5", "[2001:db8::1]"])
 def test_server_settings_accept_a_host_header_value(host: str) -> None:
     assert ServerSettings(allowed_hosts=(host,)).allowed_hosts == (host,)
 
@@ -414,7 +414,28 @@ def test_server_settings_refuse_an_allowed_host_that_cannot_match_a_host_header(
         _ = ServerSettings(allowed_hosts=(host,))
 
 
-@pytest.mark.parametrize("origin", ["https://mem.example.com", "https://mem.example.com:8443"])
+# nginx forwards $host, which never has a port, so an entry with one would get 421 on every request.
+@pytest.mark.parametrize("host", ["mem.example.com:8443", "mem.example.com:443", "[2001:db8::1]:443", "10.0.0.5:8000"])
+def test_server_settings_refuse_a_port_in_an_allowed_host(host: str) -> None:
+    with pytest.raises(ValueError, match=r"DURE_ALLOWED_HOSTS entry .* has a port"):
+        _ = ServerSettings(allowed_hosts=(host,))
+
+
+# The SDK matches "base:*" only when a port follows, so a portless Host or Origin, the normal case on 443,
+# would get 421 or 403.
+@pytest.mark.parametrize("host", ["mem.example.com:*", "[2001:db8::1]:*"])
+def test_server_settings_refuse_a_wildcard_port_in_an_allowed_host(host: str) -> None:
+    with pytest.raises(ValueError, match=r"DURE_ALLOWED_HOSTS entry .* ':\*'"):
+        _ = ServerSettings(allowed_hosts=(host,))
+
+
+def test_server_settings_refuse_a_wildcard_port_in_an_allowed_origin() -> None:
+    with pytest.raises(ValueError, match=r"DURE_ALLOWED_ORIGINS entry .* ':\*'"):
+        _ = ServerSettings(allowed_hosts=("mem.example.com",), allowed_origins=("https://mem.example.com:*",))
+
+
+# A browser keeps a port other than 443 in the Origin header, so an origin may name one.
+@pytest.mark.parametrize("origin", ["https://mem.example.com", "https://mem.example.com:8443", "https://[2001:db8::1]:8443"])
 def test_server_settings_accept_an_https_origin(origin: str) -> None:
     settings = ServerSettings(allowed_hosts=("mem.example.com",), allowed_origins=(origin,))
     assert settings.allowed_origins == (origin,)

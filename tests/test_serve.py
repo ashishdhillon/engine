@@ -3,16 +3,20 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Any, cast
 
+import psycopg
 import pytest
 import uvicorn
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from psycopg_pool import PoolTimeout
 
 from dure_mem.adapters import cli
 from dure_mem.adapters.mcp import server
 from dure_mem.config import MIGRATOR_URL_ENV
 from dure_mem.domain.tokens import IssuedToken
+from dure_mem.infra.postgres import role_check
 from tests.db import DbUnderTest
 from tests.mcp_http_client import INITIALIZE, post
 
@@ -23,7 +27,10 @@ SERVE_ENV = (
     "DURE_ALLOWED_ORIGINS",
     "DURE_MAX_REQUEST_BODY_BYTES",
     "DURE_REQUEST_TIME_LIMIT_S",
+    "WEB_CONCURRENCY",
 )
+# The dure_app password the test databases use.
+APP_PASSWORD = "dure-app-test-password"
 
 
 @dataclass
@@ -62,10 +69,18 @@ def issue_admin_token(db: DbUnderTest, monkeypatch: pytest.MonkeyPatch, capsys: 
     return token
 
 
+# Platforms that set WEB_CONCURRENCY for every process; uvicorn reads it unless workers is passed.
+@pytest.mark.parametrize("web_concurrency", [None, "2", ""], ids=["unset", "two", "empty"])
 def test_serve_runs_one_process_on_the_loopback_bind_with_the_settings(
-    fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
+    fresh_db: DbUnderTest,
+    env: pytest.MonkeyPatch,
+    fake_uvicorn: FakeUvicorn,
+    capsys: pytest.CaptureFixture[str],
+    web_concurrency: str | None,
 ) -> None:
     token = issue_admin_token(fresh_db, env, capsys)
+    if web_concurrency is not None:
+        env.setenv("WEB_CONCURRENCY", web_concurrency)
     env.setenv("DURE_DB_URL", fresh_db.app_url)
     env.setenv("DURE_PORT", "8123")
     env.setenv("DURE_ALLOWED_HOSTS", "mem.example.com")
@@ -82,8 +97,17 @@ def test_serve_runs_one_process_on_the_loopback_bind_with_the_settings(
     [(args, kwargs)] = fake_uvicorn.calls
     # An app object, not an import string: uvicorn starts worker processes only from an import string.
     assert isinstance(args[0], FastAPI)
-    assert kwargs == {"host": "127.0.0.1", "port": 8123, "access_log": False, "proxy_headers": False, "server_header": False}
+    assert kwargs == {
+        "host": "127.0.0.1",
+        "port": 8123,
+        "access_log": False,
+        "proxy_headers": False,
+        "server_header": False,
+        "workers": 1,
+    }
     assert statuses == {"token": 200, "no token": 401, "other host": 421}
+    # The real uvicorn, given these arguments, plans one worker whatever WEB_CONCURRENCY says.
+    assert uvicorn.Config(args[0], **cast(dict[str, Any], kwargs)).workers == 1  # pyright: ignore[reportExplicitAny]
 
 
 def test_serve_checks_the_token_against_the_database_on_each_request(
@@ -107,8 +131,6 @@ def test_serve_checks_the_token_against_the_database_on_each_request(
 
 
 def _token_id(db: DbUnderTest, token: str) -> str:
-    import psycopg  # noqa: PLC0415 - test-only lookup with the migration role
-
     with psycopg.connect(db.migrator_url) as conn:
         row = conn.execute("SELECT token_id FROM api_tokens WHERE token_hash = %s", (IssuedToken.digest_of(token),)).fetchone()
     assert row is not None
@@ -138,6 +160,32 @@ def test_serve_stops_when_the_database_cannot_be_reached(
     err = capsys.readouterr().err
     assert "cannot connect" in err
     assert "s3cret-pw" not in err
+    assert fake_uvicorn.calls == []
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [psycopg.OperationalError("server closed the connection: host secret-detail"), PoolTimeout("no connection")],
+    ids=["driver", "pool-timeout"],
+)
+def test_serve_stops_with_exit_2_when_the_role_check_cannot_run(
+    fresh_db: DbUnderTest,
+    env: pytest.MonkeyPatch,
+    fake_uvicorn: FakeUvicorn,
+    capsys: pytest.CaptureFixture[str],
+    failure: psycopg.Error,
+) -> None:
+    def fail(conn: object) -> None:
+        raise failure
+
+    env.setenv("DURE_DB_URL", fresh_db.app_url)
+    env.setattr(role_check, "verify_db_role", fail)
+    assert server.main([]) == server.EXIT_SETUP
+    err = capsys.readouterr().err
+    assert "cannot check the database role on dure_app@" in err
+    assert f"({type(failure).__name__})" in err
+    assert "secret-detail" not in err
+    assert APP_PASSWORD not in err
     assert fake_uvicorn.calls == []
 
 

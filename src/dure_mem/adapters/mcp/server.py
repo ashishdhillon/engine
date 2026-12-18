@@ -25,7 +25,7 @@ from dure_mem.config import APP_URL_ENV, DbSettings, PoolSettings, ServerSetting
 from dure_mem.errors import DbConnectError, DbRoleError
 from dure_mem.infra.postgres.entry_audit import PgEntryAudit
 from dure_mem.infra.postgres.pool import Pool, open_pool
-from dure_mem.infra.postgres.role_check import verify_db_role
+from dure_mem.infra.postgres.role_check import verify_pool_role
 from dure_mem.infra.postgres.token_store import PgTokenStore
 from dure_mem.infra.postgres.uow import PgStore
 
@@ -93,7 +93,8 @@ environment:
 
 exit status:
   0  stopped
-  {EXIT_SETUP}  usage error, a missing or invalid setting, a failed connection, or a role that is not dure_app
+  {EXIT_SETUP}  usage error, a missing or invalid setting, a failed connection or role check, or a role that is
+     not dure_app
 """
 
 
@@ -115,15 +116,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         return EXIT_SETUP
     try:
         try:
-            with pool.connection() as conn:
-                verify_db_role(conn)
-        except DbRoleError as e:
+            verify_pool_role(pool, db.app.redacted())
+        except (DbRoleError, DbConnectError) as e:
             print(f"dure-serve: {e}", file=sys.stderr)
             return EXIT_SETUP
         # One process. The LLM adapter keeps the cost budget and the per-key concurrency slots in process memory,
         # so a second worker would double the budget cap and the per-key call limit, and each process would open
         # its own pool. uvicorn starts worker processes only from an import string, so it gets the app object, and
         # no worker option exists. Restarts are the host's job (systemd, a container restart policy).
+        # workers=1 because, without it, uvicorn reads WEB_CONCURRENCY, which some platforms set.
         # The proxy keeps the access log; uvicorn's would show query strings. No proxy headers are trusted:
         # identity comes from the token, and the proxy sends none.
         uvicorn.run(
@@ -133,6 +134,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             access_log=False,
             proxy_headers=False,
             server_header=False,
+            workers=1,
         )
     finally:
         pool.close()

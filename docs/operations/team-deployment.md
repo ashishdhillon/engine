@@ -29,8 +29,11 @@ The engine reads these from the environment. An empty variable counts as unset.
 |---|---|---|
 | `DURE_DB_URL` | required | The `dure_app` role's connection string. `dure-serve` refuses to start with any other role. |
 | `DURE_PORT` | `8000` | The loopback port the proxy forwards to. |
-| `DURE_ALLOWED_HOSTS` | unset: only loopback `Host` headers are accepted | The name the proxy forwards as `Host`, for example `mem.example.com`. Lowercase, no scheme, comma-separated if there are several. Once set, only these are accepted; any other `Host` gets 421. |
-| `DURE_ALLOWED_ORIGINS` | unset | `https://mem.example.com`. Only `https://` origins are accepted. A request with another `Origin` header gets 403; a request without one, as MCP clients outside a browser send it, is not checked for it. Needs `DURE_ALLOWED_HOSTS`. |
+| `DURE_ALLOWED_HOSTS` | unset: only loopback `Host` headers are accepted | The name the proxy forwards as `Host`, for example `mem.example.com`. Lowercase, no scheme and **no port**, comma-separated if there are several: the template forwards nginx's `$host`, which never carries a port, even when clients connect on a port other than 443. Once set, only these are accepted; any other `Host` gets 421. |
+| `DURE_ALLOWED_ORIGINS` | unset | `https://mem.example.com`. Only `https://` origins are accepted. Unlike the host, an origin **keeps a port other than 443** (`https://mem.example.com:8443`), because a browser sends it that way. A request with another `Origin` header gets 403; a request without one, as MCP clients outside a browser send it, is not checked for it. Needs `DURE_ALLOWED_HOSTS`. |
+
+Neither takes `:*`. The MCP SDK matches an entry ending in `:*` only when the header carries a port, so it would
+refuse the usual portless request; `dure-serve` refuses such a setting at startup.
 | `DURE_MAX_REQUEST_BODY_BYTES` | `4194304` (4 MiB) | Keep `client_max_body_size` in the proxy the same. Above it: 413. |
 | `DURE_REQUEST_TIME_LIMIT_S` | `120` | Keep `proxy_read_timeout` in the proxy above it. After it: 504 `{"error": "timeout"}`. |
 
@@ -50,8 +53,8 @@ whether the first one took effect.
 ## The engine
 
 `dure-serve` starts the engine: one process, bound to `127.0.0.1` on `DURE_PORT`. Before it serves, it checks
-that `DURE_DB_URL` connects as the restricted `dure_app` role and stops with exit status 2 otherwise, or when a
-setting is missing or invalid. It reads the bind address from no setting, so a deployment cannot open it to the
+that `DURE_DB_URL` connects as the restricted `dure_app` role. It stops with exit status 2 when the role is
+another, when the database cannot be reached or the check cannot run, or when a setting is missing or invalid. It reads the bind address from no setting, so a deployment cannot open it to the
 network by mistake.
 
 It runs a single process on purpose, with no worker option. The LLM cost budget and the per-key concurrency limit
@@ -99,14 +102,19 @@ chosen over other proxies because nginx can forward a fixed allowlist of request
 (`proxy_pass_request_headers off` plus one `proxy_set_header` per header); other proxies remove headers by name, and a
 header nobody thought of passes through.
 
-1. Replace `mem.example.com` and the certificate paths. Get the certificate the way the host gets others, for example
+1. Install the file in `/etc/nginx/conf.d/` and **remove the distribution's default site**
+   (`/etc/nginx/conf.d/default.conf`, or `/etc/nginx/sites-enabled/default` on Debian and Ubuntu). The template is
+   the default server on ports 80 and 443: plain HTTP gets no answer under any name, and TLS under any name but the
+   engine's, or by IP address, is refused in the handshake. A default site left in place would still answer its own
+   name over plain HTTP and log whole request lines.
+2. Replace `mem.example.com` and the certificate paths. Get the certificate the way the host gets others, for example
    with certbot using the DNS or TLS-ALPN challenge: the template does not serve port 80, so the HTTP challenge does
    not work with it.
-2. Keep `client_max_body_size` equal to `DURE_MAX_REQUEST_BODY_BYTES` and `proxy_read_timeout` above
+3. Keep `client_max_body_size` equal to `DURE_MAX_REQUEST_BODY_BYTES` and `proxy_read_timeout` above
    `DURE_REQUEST_TIME_LIMIT_S`.
-3. Check the syntax: `deploy/nginx/check.sh` runs `nginx -t` on the template in a container with a throwaway
-   certificate. On the host itself, run `nginx -t` after installing the file.
-4. Open only 443 (and 80, which the template refuses) in the host firewall. Port 8000 stays closed: it listens on
+4. Check the syntax: `deploy/nginx/check.sh` runs `nginx -t` on the template in a container laid out this way, with
+   a throwaway certificate. On the host itself, run `nginx -t` after installing the file.
+5. Open only 443 (and 80, which the template refuses) in the host firewall. Port 8000 stays closed: it listens on
    loopback anyway.
 
 **Flood limits.** Every request to `/mcp` takes one of the engine's database connections for its token check,
@@ -135,11 +143,12 @@ read -rs TOKEN    # paste the token, then Enter; nothing is shown
 | HTTPS works | `curl -s https://mem.example.com/healthz` | `{"status":"ok"}` |
 | HSTS is sent | `curl -sI https://mem.example.com/healthz \| grep -i strict-transport-security` | one line |
 | Plain HTTP is refused | `curl -s http://mem.example.com/mcp` | empty reply (curl exit status 52), no redirect |
+| Other names are refused | `curl -sk https://<host IP address>/healthz` | TLS handshake failure (curl exit status 35) |
 | The engine is not reachable directly | `curl -s --max-time 5 http://mem.example.com:8000/healthz` | connection refused or timed out |
 | A token is needed | `curl -s -o /dev/null -w '%{http_code}' -X POST https://mem.example.com/mcp` | `401` |
 | The token works through the proxy | `mcp_initialize` below | `200`, not `421` |
 | A foreign origin is refused | `mcp_initialize -H 'Origin: https://evil.example'` | `403` |
-| A query string is refused | `curl -s -o /dev/null -w '%{http_code}' -X POST 'https://mem.example.com/mcp?x=1'` | `400` |
+| A query string is refused | `curl -s -o /dev/null -w '%{http_code}' 'https://mem.example.com/healthz?x=1'` | `400` |
 | Other paths are closed | `curl -s -o /dev/null -w '%{http_code}' https://mem.example.com/docs` | `404` |
 | No token in the logs | on the host, see below | `0` |
 
@@ -170,9 +179,9 @@ journalctl -u dure-mem | grep -cFf <(printf '%s\n' "$TOKEN")
 - **nginx access log**: the `dure_mem` format writes the method, the path without its query string, the status and
   the timing. No header value.
 - **nginx error log**: at `warn`, never `debug`; the debug log writes every request header. Some errors write the
-  whole request line, query string included. The template refuses any `/mcp` request with a query string before it
-  reaches the engine, so an engine failure does not log one. One case remains: a body above `client_max_body_size` is
-  refused before that rule runs, so an oversized request with a token in its URL has the token logged. The engine never
+  whole request line, query string included, for example when the engine is down or a body is too large. The
+  template refuses a request with a query string on every path at the server level, before the body size check and
+  before any location, so no error line holds one. The path itself is still logged, in both logs. The engine never
   reads a token from the URL; tell clients to send it only in the `Authorization` header.
 - **The engine**: `dure-serve` logs to standard error, which systemd keeps in the journal. Authentication failures go
   to the `dure_mem.security` log with a reason code and a token id, never the token. The engine does not write an

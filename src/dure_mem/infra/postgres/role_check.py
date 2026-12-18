@@ -12,10 +12,12 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 
+import psycopg
 from psycopg.rows import dict_row
 
-from dure_mem.errors import DbRoleError
+from dure_mem.errors import DbConnectError, DbRoleError
 from dure_mem.infra.postgres.connection_type import Connection
+from dure_mem.infra.postgres.pool import Pool
 
 # The schema every checked table lives in.
 _SCHEMA = "public"
@@ -42,6 +44,19 @@ _POLICIES: Mapping[str, _TablePolicy] = MappingProxyType(
         "principals": _TablePolicy(),
     }
 )
+
+
+def verify_pool_role(pool: Pool, server: str) -> None:
+    """verify_db_role on a connection from pool. A driver failure on the way, a pool timeout included, becomes a
+    DbConnectError naming server, which the caller gives without the password, and not the driver's text, which
+    can quote connection details."""
+    try:
+        with pool.connection() as conn:
+            verify_db_role(conn)
+    except psycopg.Error as e:
+        raise DbConnectError(
+            f"cannot check the database role on {server} ({type(e).__name__})", sqlstate=e.sqlstate
+        ) from None
 
 
 def verify_db_role(conn: Connection) -> None:
