@@ -731,6 +731,20 @@ def test_an_extract_call_is_recorded_as_extract():
     assert row.purpose == "extract"
 
 
+@pytest.mark.parametrize(
+    "details",
+    [{"cached_tokens": None}, {}, None],
+    ids=["cached-null", "cached-missing", "details-null"],
+)
+def test_a_usage_block_without_a_cached_count_is_taken_as_reported(details: object):
+    usage = {"prompt_tokens": 100, "completion_tokens": 20, "prompt_tokens_details": details}
+    llm, rows, _ = client(Script(ok(judge(), usage=usage)))
+    llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)
+    (row,) = rows
+    assert (row.input_tokens, row.output_tokens, row.cached_tokens) == (100, 20, 0)
+    assert row.usd_is_estimate is False
+
+
 def test_missing_usage_is_estimated_and_marked():
     llm, rows, _ = client(Script(ok(judge(), usage=None)))
     llm.compare_claim(CANDIDATE, EXISTING, scope=SCOPE)

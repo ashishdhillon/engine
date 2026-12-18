@@ -74,8 +74,12 @@ class Usage:
         return cls(len(prompt), output_tokens, is_estimate=True)
 
     @classmethod
-    def reported(cls, usage: object, *, max_tokens: int = CHAT_MAX_REPORTED_TOKENS) -> Self | None:
-        """The response's `usage` block, or None when it is missing or any count is not reported_count's."""
+    def reported(cls, usage: object) -> Self | None:
+        """The response's `usage` block, or None when it is missing or any count is not reported_count's.
+
+        A cached count that is missing or null is 0: the prompt and completion counts are still the bill. Only a cached
+        count that is present and not a token count makes the block unusable.
+        """
         raw: tuple[object, object, object]
         match usage:
             case {
@@ -83,12 +87,12 @@ class Usage:
                 "completion_tokens": object() as c,
                 "prompt_tokens_details": {"cached_tokens": object() as k},
             }:
-                raw = (p, c, k)
+                raw = (p, c, 0 if k is None else k)
             case {"prompt_tokens": object() as p, "completion_tokens": object() as c}:
                 raw = (p, c, 0)
             case _:
                 return None
-        prompt, completion, cached = (reported_count(n, max_tokens) for n in raw)
+        prompt, completion, cached = (reported_count(n, CHAT_MAX_REPORTED_TOKENS) for n in raw)
         if prompt is None or completion is None or cached is None:
             return None
         return cls(prompt, completion, cached)
