@@ -1,8 +1,6 @@
 """The AuditPort on the Postgres store: each refused tool call is one short write transaction of its own, opened
 as the refused caller, so the row stays although the call itself changes nothing."""
 
-from __future__ import annotations
-
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.errors import ErrorCode
 from dure_mem.infra.postgres.uow import PgStore

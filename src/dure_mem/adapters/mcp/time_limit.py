@@ -9,8 +9,6 @@ Cancelling does not undo what already ran. A write committed before the limit st
 caller gets 504.
 """
 
-from __future__ import annotations
-
 import logging
 
 import anyio

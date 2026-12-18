@@ -4,8 +4,6 @@ It runs before the request has a caller, so it cannot be a unit of work bound to
 digest the bearer token gives, and the principal that row names.
 """
 
-from __future__ import annotations
-
 import psycopg
 from psycopg import sql
 from psycopg.rows import dict_row

@@ -1,7 +1,5 @@
 """Requests to the MCP route as a client sends them, shared by the MCP HTTP tests."""
 
-from __future__ import annotations
-
 from fastapi.testclient import TestClient
 from httpx2 import Response
 

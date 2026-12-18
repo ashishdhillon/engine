@@ -1,8 +1,6 @@
 """dure-serve: it builds the app on Postgres with the settings from the environment, hands uvicorn the app object
 (so one process) on the loopback bind, and stops before serving when a setting or the database role is wrong."""
 
-from __future__ import annotations
-
 from collections.abc import Callable
 from dataclasses import dataclass, field
 

@@ -1,8 +1,6 @@
 """The HTTP boundary of a team deployment behind a TLS reverse proxy: the deployment Host and Origin are served and
 any other gets 421 or 403, the request body and the request time are bounded, and no log holds token text."""
 
-from __future__ import annotations
-
 import json
 import logging
 import time

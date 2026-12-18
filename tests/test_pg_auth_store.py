@@ -1,8 +1,6 @@
 """The Postgres token store and audit writer, with the app role: one statement finds a token and its principal,
 nothing is cached, and a refused tool call leaves one committed audit row."""
 
-from __future__ import annotations
-
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import LiteralString
