@@ -19,9 +19,10 @@ from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import SurrogateError, embed_text_hmac
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.hash_embedder import HashEmbedder, hash_vector
+from dure_mem.infra.upstage import embedder as embedder_module
 from dure_mem.infra.upstage.embedder import SolarEmbedder
 from dure_mem.infra.upstage.llm_client import SolarLlm, hmac_sha256
-from dure_mem.infra.upstage.pricing import BudgetGuard
+from dure_mem.infra.upstage.pricing import BudgetGuard, PriceBand
 from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import HttpResponse
 from dure_mem.ports.embedder import EMBEDDING_DIM, EmbedderPort, Vector
@@ -327,6 +328,21 @@ def test_without_a_usage_block_the_cost_is_estimated_from_the_request_length():
     assert (row.input_tokens, row.usd_is_estimate) == (62, True)
 
 
+@pytest.mark.parametrize("prompt_tokens", [True, -1, 10**400], ids=["bool", "negative", "past-float"])
+def test_unusable_prompt_tokens_are_charged_as_the_estimate(prompt_tokens: object):
+    solar, rows, _ = embedder(Script(ok([unit(0)], usage={"prompt_tokens": prompt_tokens})))
+    vectors, _ = solar.embed_passages(["a passage"], scope=SCOPE)
+    assert vectors == [tuple(unit(0))]
+    (row,) = rows
+    assert (row.input_tokens, row.usd_is_estimate) == (62, True)
+
+
+def test_an_empty_model_id_is_recorded_as_the_configured_model():
+    solar, rows, _ = embedder(Script(ok([unit(0)], model="")))
+    _, meta = solar.embed_passages(["a"], scope=SCOPE)
+    assert rows[0].model == meta.model == PASSAGE
+
+
 def test_an_answer_from_another_model_is_recorded_under_that_model_and_warned_once(caplog: pytest.LogCaptureFixture):
     other = "solar-embedding-2-passage-251201"
     script = Script(ok([unit(0)], model=other), ok([unit(0)], model=other))
@@ -349,12 +365,26 @@ def test_an_answer_from_another_model_is_recorded_under_that_model_and_warned_on
         (ok([unit(0)]), "1 embeddings for 2 inputs"),
         (ok([unit(0), unit(1)], indexes=[0, 0]), "an embedding without its own index within the inputs"),
         (ok([unit(0), unit(1)], indexes=[0, 2]), "an embedding without its own index within the inputs"),
+        (ok([unit(0), unit(1)], indexes=[0, True]), "an embedding without its own index within the inputs"),
         (ok([unit(0), [1.0] * (EMBEDDING_DIM - 1)]), "embedding 1 is not 1024 finite numbers"),
         (ok([unit(0), [1.0] * (EMBEDDING_DIM + 1)]), "embedding 1 is not 1024 finite numbers"),
         (ok([unit(0), [*unit(0)[:-1], "0.5"]]), "embedding 1 is not 1024 finite numbers"),
         (ok([unit(0), [*unit(0)[:-1], True]]), "embedding 1 is not 1024 finite numbers"),
+        (ok([unit(0), [*unit(0)[:-1], 10**400]]), "embedding 1 is not 1024 finite numbers"),
     ],
-    ids=["not-json", "no-data", "count", "repeated-index", "index-out-of-range", "short", "long", "string", "bool"],
+    ids=[
+        "not-json",
+        "no-data",
+        "count",
+        "repeated-index",
+        "index-out-of-range",
+        "bool-index",
+        "short",
+        "long",
+        "string",
+        "bool",
+        "int-past-float",
+    ],
 )
 def test_an_unreadable_answer_fails_as_invalid_response_and_is_still_charged(response: HttpResponse, problem: str):
     solar, rows, _ = embedder(Script(response))
@@ -506,6 +536,19 @@ def test_one_budget_counts_the_llm_and_the_embedder_together():
     solar, _, _ = embedder(Script(ok([unit(0)], model=QUERY, usage={"prompt_tokens": 1000})), budget=shared)
     solar.embed_query("q", scope=SCOPE)
     assert llm.spent_usd == shared.spent_usd == 0.00002
+
+
+def test_a_price_table_without_a_band_for_now_fails_at_startup(monkeypatch: pytest.MonkeyPatch):
+    ended = PriceBand("ended", None, NOW, 0.02, 0.0, 0.0)
+    monkeypatch.setattr(embedder_module, "EMBED_PRICES", (ended,))
+    with pytest.raises(LookupError, match="no price band covers"):
+        SolarEmbedder(
+            EmbedSettings("test-key"),
+            budget=BudgetGuard(1.0),
+            slots=CallSlots(per_org=1, per_key=1),
+            prompt_hmac=PROMPT_HMAC,
+            clock=lambda: NOW,
+        )
 
 
 def test_a_clock_without_a_timezone_is_refused():

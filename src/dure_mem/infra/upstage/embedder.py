@@ -74,16 +74,30 @@ def _vector(value: object) -> Vector | None:
         return None
     numbers: list[float] = []
     for item in items:
-        if isinstance(item, bool) or not isinstance(item, int | float) or not math.isfinite(item):
+        if isinstance(item, bool) or not isinstance(item, int | float):
             return None
-        numbers.append(float(item))
+        number = _as_float(item)
+        if number is None or not math.isfinite(number):
+            return None
+        numbers.append(number)
     return tuple(numbers)
+
+
+def _as_float(number: float) -> float | None:
+    """number as a float, or None for an int past the largest float, which JSON can carry and float() refuses."""
+    try:
+        return float(number)
+    except OverflowError:
+        return None
 
 
 def _usage(value: object) -> Usage | None:
     """Input tokens from the response's usage block. An embedding has no output tokens, so only prompt_tokens counts."""
     match value:
-        case {"prompt_tokens": int() as tokens} if not isinstance(tokens, bool) and tokens >= 0:
+        # A count past the largest float cannot be costed, so the request is charged its estimate instead.
+        case {"prompt_tokens": int() as tokens} if (
+            not isinstance(tokens, bool) and tokens >= 0 and _as_float(tokens) is not None
+        ):
             return Usage(tokens, 0)
         case _:
             return None
