@@ -70,12 +70,16 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 # urllib rather than http.client: urllib reads HTTPS_PROXY, and a team server may reach the API only through a
 # proxy. urllib also follows redirects on its own, which is why _NoRedirect is needed.
 _OPENER = urllib.request.build_opener(_NoRedirect)
+# Plain http only ever goes to a loopback test server (check_endpoint), and through a proxy the key would reach the
+# proxy unencrypted, so it goes direct whatever http_proxy says.
+_DIRECT_OPENER = urllib.request.build_opener(_NoRedirect, urllib.request.ProxyHandler({}))
 
 
 def urllib_transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
     req = urllib.request.Request(url, body, dict(headers), method="POST")
+    opener = _DIRECT_OPENER if req.type == "http" else _OPENER
     try:
-        with _OPENER.open(req, timeout=timeout) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             return HttpResponse(resp.status, dict(resp.headers.items()), resp.read())
     except urllib.error.HTTPError as e:
         with e:  # an HTTPError holds the response's socket until it is closed
