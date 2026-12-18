@@ -1,10 +1,14 @@
 """Solar Embedding 2 behind EmbedderPort.
 
-SolarEmbedder sends the texts in NFC, the form embed_text_hmac hashes, to the embeddings endpoint in batches of at most
-settings.batch_size inputs and EMBED_MAX_REQUEST_TOKENS tokens. Each request is one paid call, run like a SolarLlm call: it takes the concurrency slots, reserves the budget, sends through
-transport.send, charges what the outcome may have cost, and writes one ledger row with purpose "embed" once the slots
-are released. The budget and the slots are passed in, so the LLM and the embedder on one API key count against one
-cap and one per-key limit.
+SolarEmbedder sends the texts in NFC, the form embed_text_hmac hashes, to the embeddings endpoint, inside a JSON
+request body. It cuts them into requests of at most settings.batch_size inputs and at most EMBED_MAX_REQUEST_TOKENS
+characters of text, one character counted as one token; a single text longer than that is sent alone, for the
+provider to refuse. Each request is one paid call, run like a SolarLlm call: it takes the concurrency slots, reserves
+the budget, sends through transport.send, charges what the outcome may have cost, and writes one ledger row with
+purpose "embed" once the slots are released.
+
+The budget and the slots are passed in. A caller that passes SolarLlm's pair makes the two clients on one API key
+count against one cap and one per-key limit; nothing builds that pair yet.
 
 When a later batch fails, the earlier batches are paid and in the ledger, and the call still raises: the port returns
 all the vectors or none.
@@ -14,14 +18,13 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import cast
 
-from dure_mem.config import EMBED_MAX_REQUEST_TOKENS, EmbedSettings
+from dure_mem.config import EMBED_MAX_REQUEST_TOKENS, EMBED_PASSAGE_MODEL, EMBED_QUERY_MODEL, EmbedSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import nfc
 from dure_mem.errors import LlmUnavailableError
@@ -35,6 +38,7 @@ from dure_mem.infra.upstage.pricing import (
     Usage,
     cost_usd,
     price_at,
+    reported_count,
 )
 from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import (
@@ -65,8 +69,12 @@ class Embedded:
     usage: Usage | None  # None when the response has no usable prompt_tokens
 
 
+# The largest finite float32. pgvector stores each value as a float32, so a larger value cannot be stored.
+_FLOAT32_MAX = 3.4028234663852886e38
+
+
 def _vector(value: object) -> Vector | None:
-    """value as a Vector, or None unless it is a list of EMBEDDING_DIM finite numbers."""
+    """value as a Vector, or None unless it is a list of EMBEDDING_DIM numbers that float32 can hold."""
     if not isinstance(value, list):
         return None
     items = cast("list[object]", value)
@@ -74,31 +82,22 @@ def _vector(value: object) -> Vector | None:
         return None
     numbers: list[float] = []
     for item in items:
-        if isinstance(item, bool) or not isinstance(item, int | float):
+        # abs() <= the float32 maximum is False for NaN and the infinities too, and an int that passes fits a float.
+        if isinstance(item, bool) or not isinstance(item, int | float) or not abs(item) <= _FLOAT32_MAX:
             return None
-        number = _as_float(item)
-        if number is None or not math.isfinite(number):
-            return None
-        numbers.append(number)
+        numbers.append(float(item))
     return tuple(numbers)
 
 
-def _as_float(number: float) -> float | None:
-    """number as a float, or None for an int past the largest float, which JSON can carry and float() refuses."""
-    try:
-        return float(number)
-    except OverflowError:
-        return None
-
-
 def _usage(value: object) -> Usage | None:
-    """Input tokens from the response's usage block. An embedding has no output tokens, so only prompt_tokens counts."""
+    """Input tokens from the response's usage block. An embedding has no output tokens, so only prompt_tokens counts.
+
+    The count is read by reported_count, the chat reader's rule, bounded by the most one request can hold.
+    """
     match value:
-        # A count past the largest float cannot be costed, so the request is charged its estimate instead.
-        case {"prompt_tokens": int() as tokens} if (
-            not isinstance(tokens, bool) and tokens >= 0 and _as_float(tokens) is not None
-        ):
-            return Usage(tokens, 0)
+        case {"prompt_tokens": object() as raw}:
+            tokens = reported_count(raw, EMBED_MAX_REQUEST_TOKENS)
+            return None if tokens is None else Usage(tokens, 0)
         case _:
             return None
 
@@ -128,7 +127,7 @@ def read_embeddings_200(body: bytes, count: int) -> Embedded | Unreadable:
             return Unreadable("an embedding without its own index within the inputs")
         vector = _vector(entry.get("embedding"))
         if vector is None:
-            return Unreadable(f"embedding {index} is not {EMBEDDING_DIM} finite numbers")
+            return Unreadable(f"embedding {index} is not {EMBEDDING_DIM} float32 numbers")
         by_index[index] = vector
     model_id = envelope.get("model")
     return Embedded(
@@ -182,7 +181,7 @@ class SolarEmbedder:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
-        """budget and slots are the ones SolarLlm uses on the same API key, so both clients count against one cap
+        """Pass the budget and slots that SolarLlm uses on the same API key, so both clients count against one cap
         and one per-key limit."""
         now = clock()
         if now.tzinfo is None:
@@ -198,16 +197,16 @@ class SolarEmbedder:
         self._clock = clock
         self._sleep = sleep
         self._model_id_warnings = {
-            model: ModelIdWarnings(model, "Embedder") for model in (settings.passage_model, settings.query_model)
+            model: ModelIdWarnings(model, "Embedder") for model in (EMBED_PASSAGE_MODEL, EMBED_QUERY_MODEL)
         }
 
     @property
     def passage_model(self) -> str:
-        return self._settings.passage_model
+        return EMBED_PASSAGE_MODEL
 
     @property
     def query_model(self) -> str:
-        return self._settings.query_model
+        return EMBED_QUERY_MODEL
 
     def embed_passages(
         self, texts: Sequence[str], *, scope: ScopeRef, record_id: int | None = None
@@ -225,9 +224,13 @@ class SolarEmbedder:
             metas.append(meta)
         if not metas:
             return [], EmbedCallMeta(self.passage_model, 0, 0.0)
-        # Every batch is sent to the same model, so the last answer's id names the model of all of them.
+        models = sorted({m.model for m in metas})
+        if len(models) > 1:
+            # The model id is stored with each vector, and vectors of two models are not comparable. Every batch is
+            # paid and in the ledger by now.
+            raise LlmUnavailableError("invalid_response", f"batches answered by different models: {', '.join(models)}")
         return vectors, EmbedCallMeta(
-            metas[-1].model, sum(m.input_tokens for m in metas), sum(m.estimated_usd for m in metas)
+            models[0], sum(m.input_tokens for m in metas), sum(m.estimated_usd for m in metas)
         )
 
     def embed_query(self, text: str, *, scope: ScopeRef) -> tuple[Vector, EmbedCallMeta]:
@@ -237,9 +240,9 @@ class SolarEmbedder:
     def _batches(self, texts: list[str]) -> Iterator[list[str]]:
         """texts in order, cut into requests within both of the provider's limits.
 
-        Tokens are counted as one per character, the estimate the budget reserves by. It is not a bound, so a request
-        close to the limit can still be refused, and a single text over the limit is sent alone for the provider to
-        refuse.
+        Tokens are counted as one per character of the texts. The budget reserves one token per character of the
+        whole JSON payload, so it holds a little more than this count. Neither is a bound, so a request close to the
+        limit can still be refused, and a single text over the limit is sent alone for the provider to refuse.
         """
         batch: list[str] = []
         tokens = 0
@@ -281,8 +284,9 @@ class SolarEmbedder:
             case RateLimited():
                 raise LlmUnavailableError("llm_rate_limited", f"429 after {MAX_RETRIES} retries")
             case ErrorStatus(status, body):
-                # The body tells a bad key from a rejected input, so it goes to the log only.
-                log.warning("Embedding HTTP %d: %s", status, body[:200].decode(errors="replace"))
+                # The body can quote the input, and a log line is out of reach of a targeted delete, so only its
+                # length is logged.
+                log.warning("Embedding HTTP %d (%d-byte body)", status, len(body))
                 raise LlmUnavailableError("llm_error", f"HTTP {status}")
             case SentAndLost(cause):
                 # The provider may have finished and billed it, so charge the reservation.

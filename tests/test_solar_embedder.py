@@ -37,6 +37,8 @@ NOW = datetime(2026, 12, 17, 3, 0, tzinfo=UTC)
 PROMPT_HMAC = hmac_sha256(b"test-hmac-key")
 PASSAGE = "solar-embedding-2-passage"
 QUERY = "solar-embedding-2-query"
+# The non-zero slots of hash_vector("deploys freeze on fridays"), rounded: four terms, each in its own slot.
+HASH_GOLDEN = {44: -0.5, 390: 0.5, 645: 0.5, 884: -0.5}
 
 
 def unit(slot: int) -> list[float]:
@@ -140,6 +142,30 @@ def port(request: pytest.FixtureRequest) -> EmbedderPort:
     return make()
 
 
+@dataclass
+class Failing:
+    """A port whose every call fails, and how many calls it has made."""
+
+    port: EmbedderPort
+    calls: Callable[[], int]
+
+
+def failing_hash() -> Failing:
+    fake = HashEmbedder(fail_with="llm_error")
+    return Failing(fake, lambda: len(fake.calls))
+
+
+def failing_solar() -> Failing:
+    script = Script(*[HttpResponse(500, {}, b"")] * 10)
+    return Failing(embedder(script)[0], lambda: len(script.sent))
+
+
+@pytest.fixture(params=[failing_hash, failing_solar], ids=["hash", "solar"])
+def failing(request: pytest.FixtureRequest) -> Failing:
+    make: Callable[[], Failing] = request.param
+    return make()
+
+
 def is_valid(vector: Vector) -> bool:
     return len(vector) == EMBEDDING_DIM and all(math.isfinite(v) for v in vector)
 
@@ -175,6 +201,30 @@ def test_a_text_with_an_unpaired_surrogate_raises_surrogate_error(port: Embedder
         port.embed_passages(["text 0", "private note \ud83d"], scope=SCOPE)
 
 
+def test_a_failing_port_still_answers_an_empty_list_without_a_call(failing: Failing):
+    vectors, _ = failing.port.embed_passages([], scope=SCOPE)
+    assert vectors == []
+    assert failing.calls() == 0
+
+
+def test_a_failing_port_still_refuses_the_callers_mistakes_before_any_call(failing: Failing):
+    with pytest.raises(TypeError, match="not one string"):
+        failing.port.embed_passages("hello", scope=SCOPE)
+    with pytest.raises(SurrogateError):
+        failing.port.embed_passages(["text 0", "private note \ud83d"], scope=SCOPE)
+    with pytest.raises(SurrogateError):
+        failing.port.embed_query("private note \ud83d", scope=SCOPE)
+    assert failing.calls() == 0
+
+
+def test_a_failing_port_raises_llm_unavailable_for_a_call(failing: Failing):
+    with pytest.raises(LlmUnavailableError):
+        failing.port.embed_passages(["text 0"], scope=SCOPE)
+    with pytest.raises(LlmUnavailableError):
+        failing.port.embed_query("query 0", scope=SCOPE)
+    assert failing.calls() == 2
+
+
 def test_every_vector_column_in_the_schema_has_the_port_width():
     widths = {
         int(n)
@@ -191,6 +241,12 @@ def test_hash_vector_is_the_same_for_the_same_text_and_has_length_one():
     first = hash_vector("배포는 금요일에 하지 않는다")
     assert first == hash_vector("배포는 금요일에 하지 않는다")
     assert math.isclose(math.sqrt(sum(v * v for v in first)), 1.0)
+
+
+def test_hash_vector_is_pinned_so_it_is_the_same_in_every_process():
+    """hash() is salted per process; SHA-256 is not. A golden value catches a switch to anything that varies."""
+    vector = hash_vector("deploys freeze on fridays")
+    assert {slot: round(v, 6) for slot, v in enumerate(vector) if v} == HASH_GOLDEN
 
 
 def test_hash_vectors_of_texts_sharing_terms_are_closer_than_of_texts_sharing_none():
@@ -270,7 +326,7 @@ def test_more_tokens_than_one_request_allows_are_sent_in_batches():
     assert vectors == [tuple(unit(i)) for i in range(4)]
 
 
-def test_texts_are_sent_in_nfc_so_the_bytes_sent_are_the_bytes_the_cache_key_hashes():
+def test_texts_are_sent_in_nfc_so_the_text_sent_is_the_text_the_cache_key_hashes():
     composed, decomposed = "배포 0", "\u1107\u1162\u1111\u1169 0"
     assert embed_text_hmac(b"k", composed) == embed_text_hmac(b"k", decomposed)
     script = Script(echo, echo, echo)
@@ -280,6 +336,15 @@ def test_texts_are_sent_in_nfc_so_the_bytes_sent_are_the_bytes_the_cache_key_has
     solar.embed_query(decomposed, scope=SCOPE)
     assert [inputs(s.body) for s in script.sent] == [[composed]] * 3
     assert script.sent[0].raw == script.sent[1].raw
+
+
+def test_korean_text_is_sent_as_utf_8_not_as_escapes():
+    """An escaped Hangul syllable is six characters, so ensure_ascii would also grow the reservation six-fold."""
+    script = Script(echo)
+    solar, _, _ = embedder(script)
+    solar.embed_query("배포 0", scope=SCOPE)
+    assert "배포 0".encode() in script.sent[0].raw
+    assert b"\\u" not in script.sent[0].raw
 
 
 def test_a_surrogate_in_a_later_text_fails_before_any_batch_is_sent():
@@ -330,19 +395,42 @@ def test_without_a_usage_block_the_cost_is_estimated_from_the_request_length():
     assert (row.input_tokens, row.usd_is_estimate) == (62, True)
 
 
-@pytest.mark.parametrize("prompt_tokens", [True, -1, 10**400], ids=["bool", "negative", "past-float"])
+@pytest.mark.parametrize(
+    "prompt_tokens",
+    [True, -1, "12", EMBED_MAX_REQUEST_TOKENS + 1, 2**31, 10**15, 10**400],
+    ids=["bool", "negative", "string", "past-request-limit", "past-int4", "huge", "past-float"],
+)
 def test_unusable_prompt_tokens_are_charged_as_the_estimate(prompt_tokens: object):
-    solar, rows, _ = embedder(Script(ok([unit(0)], usage={"prompt_tokens": prompt_tokens})))
+    budget = BudgetGuard(1.0)
+    solar, rows, _ = embedder(Script(ok([unit(0)], usage={"prompt_tokens": prompt_tokens})), budget=budget)
     vectors, _ = solar.embed_passages(["a passage"], scope=SCOPE)
     assert vectors == [tuple(unit(0))]
     (row,) = rows
     assert (row.input_tokens, row.usd_is_estimate) == (62, True)
+    assert budget.spent_usd == row.estimated_usd > 0
+
+
+def test_prompt_tokens_at_the_request_limit_are_taken_as_reported():
+    usage = {"prompt_tokens": EMBED_MAX_REQUEST_TOKENS}
+    solar, rows, _ = embedder(Script(ok([unit(0)], usage=usage)))
+    solar.embed_passages(["a passage"], scope=SCOPE)
+    assert (rows[0].input_tokens, rows[0].usd_is_estimate) == (EMBED_MAX_REQUEST_TOKENS, False)
 
 
 def test_an_empty_model_id_is_recorded_as_the_configured_model():
     solar, rows, _ = embedder(Script(ok([unit(0)], model="")))
     _, meta = solar.embed_passages(["a"], scope=SCOPE)
     assert rows[0].model == meta.model == PASSAGE
+
+
+def test_batches_answered_by_different_models_are_refused_after_each_is_paid():
+    script = Script(ok([unit(0)]), ok([unit(1)], model="solar-embedding-2-passage-251201"))
+    solar, rows, _ = embedder(script, batch_size=1)
+    with pytest.raises(LlmUnavailableError) as e:
+        solar.embed_passages(["text 0", "text 1"], scope=SCOPE)
+    assert e.value.reason == "invalid_response"
+    assert "different models" in str(e.value)
+    assert len(rows) == 2
 
 
 def test_an_answer_from_another_model_is_recorded_under_that_model_and_warned_once(caplog: pytest.LogCaptureFixture):
@@ -368,11 +456,14 @@ def test_an_answer_from_another_model_is_recorded_under_that_model_and_warned_on
         (ok([unit(0), unit(1)], indexes=[0, 0]), "an embedding without its own index within the inputs"),
         (ok([unit(0), unit(1)], indexes=[0, 2]), "an embedding without its own index within the inputs"),
         (ok([unit(0), unit(1)], indexes=[0, True]), "an embedding without its own index within the inputs"),
-        (ok([unit(0), [1.0] * (EMBEDDING_DIM - 1)]), "embedding 1 is not 1024 finite numbers"),
-        (ok([unit(0), [1.0] * (EMBEDDING_DIM + 1)]), "embedding 1 is not 1024 finite numbers"),
-        (ok([unit(0), [*unit(0)[:-1], "0.5"]]), "embedding 1 is not 1024 finite numbers"),
-        (ok([unit(0), [*unit(0)[:-1], True]]), "embedding 1 is not 1024 finite numbers"),
-        (ok([unit(0), [*unit(0)[:-1], 10**400]]), "embedding 1 is not 1024 finite numbers"),
+        (ok([unit(0), [1.0] * (EMBEDDING_DIM - 1)]), "embedding 1 is not 1024 float32 numbers"),
+        (ok([unit(0), [1.0] * (EMBEDDING_DIM + 1)]), "embedding 1 is not 1024 float32 numbers"),
+        (ok([unit(0), [*unit(0)[:-1], "0.5"]]), "embedding 1 is not 1024 float32 numbers"),
+        (ok([unit(0), [*unit(0)[:-1], True]]), "embedding 1 is not 1024 float32 numbers"),
+        (ok([unit(0), [*unit(0)[:-1], 10**400]]), "embedding 1 is not 1024 float32 numbers"),
+        (ok([unit(0), [*unit(0)[:-1], 1e39]]), "embedding 1 is not 1024 float32 numbers"),
+        (ok([unit(0), [*unit(0)[:-1], -1e39]]), "embedding 1 is not 1024 float32 numbers"),
+        (HttpResponse(200, {}, b"[" * 200_000), "envelope: RecursionError"),
     ],
     ids=[
         "not-json",
@@ -386,16 +477,21 @@ def test_an_answer_from_another_model_is_recorded_under_that_model_and_warned_on
         "string",
         "bool",
         "int-past-float",
+        "past-float32",
+        "past-float32-negative",
+        "too-deep",
     ],
 )
 def test_an_unreadable_answer_fails_as_invalid_response_and_is_still_charged(response: HttpResponse, problem: str):
-    solar, rows, _ = embedder(Script(response))
+    budget = BudgetGuard(1.0)
+    solar, rows, _ = embedder(Script(response), budget=budget)
     with pytest.raises(LlmUnavailableError) as e:
         solar.embed_passages(["a", "b"], scope=SCOPE)
     assert e.value.reason == "invalid_response"
     assert problem in str(e.value)
     (row,) = rows
     assert row.usd_is_estimate
+    assert budget.spent_usd == row.estimated_usd > 0
 
 
 def test_a_nan_in_a_vector_is_unreadable():
@@ -433,6 +529,14 @@ def test_an_error_status_fails_as_llm_error_and_costs_nothing():
         solar.embed_query("q", scope=SCOPE)
     assert (e.value.reason, str(e.value)) == ("llm_error", "llm_error: HTTP 401")
     assert rows == []
+
+
+def test_an_error_body_that_quotes_the_input_is_not_logged(caplog: pytest.LogCaptureFixture):
+    body = b'{"error": {"message": "input too long: private note"}}'
+    solar, _, _ = embedder(Script(HttpResponse(400, {}, body)))
+    with caplog.at_level(logging.WARNING), pytest.raises(LlmUnavailableError):
+        solar.embed_query("private note", scope=SCOPE)
+    assert [r.getMessage() for r in caplog.records] == [f"Embedding HTTP 400 ({len(body)}-byte body)"]
 
 
 def test_a_redirect_status_fails_as_llm_error():
@@ -474,13 +578,15 @@ def test_a_request_that_never_arrived_costs_nothing():
 
 
 def test_a_request_lost_after_sending_is_charged_its_estimate():
-    solar, rows, _ = embedder(Script(ConnectionResetError()))
+    budget = BudgetGuard(1.0)
+    solar, rows, _ = embedder(Script(ConnectionResetError()), budget=budget)
     with pytest.raises(LlmUnavailableError) as e:
         solar.embed_query("q", scope=SCOPE)
     assert e.value.reason == "llm_error"
     (row,) = rows
     # One token per character of '{"model": "solar-embedding-2-query", "input": ["q"]}'.
     assert (row.model, row.input_tokens, row.usd_is_estimate) == (QUERY, 52, True)
+    assert budget.spent_usd == row.estimated_usd > 0
 
 
 def test_a_later_batch_failing_keeps_the_earlier_batch_paid_and_raises():
@@ -605,6 +711,18 @@ def test_an_embedding_waits_for_a_free_key_slot():
     assert not gate.arrived.acquire(timeout=0.2)  # org-b waits for the one key slot
     gate.release.set()
     assert [f.exception(timeout=10) for f in futures] == [None, None]
+
+
+def test_an_embedding_waits_for_a_free_slot_of_its_own_org_only():
+    gate = Gate()
+    solar = gated(gate, CallSlots(per_org=1, per_key=8))
+    futures = start_queries(solar, ["org-a", "org-a"])
+    assert gate.arrived.acquire(timeout=5)
+    assert not gate.arrived.acquire(timeout=0.2)  # the second org-a request waits for org-a's one slot
+    (other,) = start_queries(solar, ["org-b"])
+    assert gate.arrived.acquire(timeout=2)  # org-b has a slot of its own; the gate holds the others for 5s
+    gate.release.set()
+    assert [f.exception(timeout=10) for f in [*futures, other]] == [None, None, None]
 
 
 def test_an_embedding_waiting_for_a_key_slot_holds_no_reservation():

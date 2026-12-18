@@ -8,6 +8,7 @@ from collections.abc import Sequence
 
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.terms import index_terms
+from dure_mem.domain.text_norm import nfc
 from dure_mem.errors import LlmFailureReason, LlmUnavailableError
 from dure_mem.ports.embedder import EMBEDDING_DIM, EmbedCallMeta, Vector
 
@@ -36,7 +37,12 @@ def hash_vector(text: str) -> Vector:
 
 class HashEmbedder:
     """Embeds with hash_vector for both passages and queries. Set `fail_with` to make every call fail like the real
-    port."""
+    port.
+
+    It checks its input in the real adapter's order, so a pipeline tested on it sees the same errors: a bare str
+    raises TypeError and a surrogate raises SurrogateError, both before any call, and an empty list makes no call.
+    Only a call is recorded in `calls`, and only a call fails with `fail_with`.
+    """
 
     passage_model = HASH_MODEL
     query_model = HASH_MODEL
@@ -45,10 +51,12 @@ class HashEmbedder:
         self._fail_with: LlmFailureReason | None = fail_with
         self.calls: list[tuple[str, int]] = []  # (method, number of texts)
 
-    def _fail_if_set(self) -> None:
-        # A new exception each time: re-raising one object grows its traceback with every raise.
+    def _call(self, method: str, texts: list[str]) -> list[Vector]:
+        self.calls.append((method, len(texts)))
         if self._fail_with is not None:
+            # A new exception each time: re-raising one object grows its traceback with every raise.
             raise LlmUnavailableError(self._fail_with, "fake")
+        return [hash_vector(t) for t in texts]
 
     def embed_passages(
         self, texts: Sequence[str], *, scope: ScopeRef, record_id: int | None = None
@@ -56,11 +64,11 @@ class HashEmbedder:
         if isinstance(texts, str):
             # The same refusal as SolarEmbedder, so a test on the fake finds the mistake too.
             raise TypeError("texts must be a sequence of texts, not one string")
-        self.calls.append(("passages", len(texts)))
-        self._fail_if_set()
-        return [hash_vector(t) for t in texts], EmbedCallMeta(HASH_MODEL, 0, 0.0)
+        sent = [nfc(text) for text in texts]
+        if not sent:
+            return [], EmbedCallMeta(HASH_MODEL, 0, 0.0)
+        return self._call("passages", sent), EmbedCallMeta(HASH_MODEL, 0, 0.0)
 
     def embed_query(self, text: str, *, scope: ScopeRef) -> tuple[Vector, EmbedCallMeta]:
-        self.calls.append(("query", 1))
-        self._fail_if_set()
-        return hash_vector(text), EmbedCallMeta(HASH_MODEL, 0, 0.0)
+        (vector,) = self._call("query", [nfc(text)])
+        return vector, EmbedCallMeta(HASH_MODEL, 0, 0.0)

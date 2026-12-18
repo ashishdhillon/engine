@@ -36,6 +36,9 @@ def serving_redirects(code: int) -> Generator[RedirectServers]:
 
     class Api(http.server.BaseHTTPRequestHandler):
         def do_POST(self) -> None:
+            # Read the whole body before answering. Answering first can reset the connection while the client still
+            # writes, and the call then fails for that reason, whether or not the redirect would have been followed.
+            _ = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             self.send_response(code)
             self.send_header("Location", f"http://127.0.0.1:{other.server_port}{self.path}")
             self.end_headers()

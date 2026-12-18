@@ -27,11 +27,12 @@ class EmbedCallMeta:
 class EmbedderPort(Protocol):
     """Embeds stored passages and search queries with two models that share one vector space.
 
-    Every vector has EMBEDDING_DIM finite values. A text is embedded in its NFC form, the form embed_text_hmac hashes.
-    Two mistakes of the caller raise before any call: SurrogateError for a text with an unpaired surrogate, and
-    TypeError for one str passed as texts. Every other failure raises LlmUnavailableError, the same error as the LLM
-    port, so the pipeline sends the record to judging_pending in one place. Call it outside any database write
-    transaction: a call can wait on the network for a long time.
+    Every vector has EMBEDDING_DIM finite values that float32 can hold, the precision they are stored at. A text is
+    embedded in its NFC form, the form embed_text_hmac hashes. Two mistakes of the caller raise before any call:
+    SurrogateError for a text with an unpaired surrogate, and TypeError for one str passed as texts. Bad settings are
+    refused when the implementation is built. Every other failure of a call, whatever the provider answers, raises
+    LlmUnavailableError, the same error as the LLM port, so the pipeline sends the record to judging_pending in one
+    place. Call it outside any database write transaction: a call can wait on the network for a long time.
     """
 
     @property

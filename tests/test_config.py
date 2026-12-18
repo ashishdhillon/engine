@@ -5,10 +5,15 @@ the key. EmbedSettings reads the same key and refuses a batch size the provider 
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
+
 import pytest
 from psycopg import conninfo
 
 from dure_mem.config import (
+    EMBED_PASSAGE_MODEL,
+    EMBED_QUERY_MODEL,
     DbSettings,
     DbUrl,
     EmbedSettings,
@@ -310,7 +315,7 @@ def test_llm_settings_refuse_a_key_concurrency_limit_below_one(limit: int) -> No
 def test_embed_from_env_reads_the_llm_key_and_defaults_to_solar_embedding_2(llm_env: pytest.MonkeyPatch) -> None:
     settings = EmbedSettings.from_env()
     assert settings.api_key == "test-key"
-    assert (settings.passage_model, settings.query_model) == ("solar-embedding-2-passage", "solar-embedding-2-query")
+    assert (EMBED_PASSAGE_MODEL, EMBED_QUERY_MODEL) == ("solar-embedding-2-passage", "solar-embedding-2-query")
     assert settings.batch_size == 100
 
 
@@ -328,3 +333,50 @@ def test_embed_settings_refuse_a_key_that_cannot_be_sent_and_name_the_variable(k
 def test_embed_settings_refuse_a_batch_size_outside_what_the_provider_takes(size: int) -> None:
     with pytest.raises(ValueError, match=f"batch_size must be within 1..100, got {size}"):
         EmbedSettings(api_key="test-key", batch_size=size)
+
+
+def llm_settings(*, base_url: str = "https://api.upstage.ai/v1", timeout: float = 60.0) -> LlmSettings:
+    return LlmSettings(api_key="test-key", budget_usd=None, base_url=base_url, timeout=timeout)
+
+
+def embed_settings(*, base_url: str = "https://api.upstage.ai/v1", timeout: float = 30.0) -> EmbedSettings:
+    return EmbedSettings(api_key="test-key", base_url=base_url, timeout=timeout)
+
+
+type MakeSettings = Callable[..., LlmSettings | EmbedSettings]
+ENDPOINT_SETTINGS = [pytest.param(llm_settings, id="llm"), pytest.param(embed_settings, id="embed")]
+
+
+@pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "",
+        "api.upstage.ai/v1",
+        "http://api.upstage.ai/v1",
+        "http://other.example/v1",
+        "ftp://api.upstage.ai/v1",
+        "https:///v1",
+    ],
+)
+def test_settings_refuse_an_endpoint_the_key_must_not_go_to(make: MakeSettings, base_url: str) -> None:
+    with pytest.raises(ValueError, match="base_url must be an https URL"):
+        make(base_url=base_url)
+
+
+@pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
+@pytest.mark.parametrize("base_url", ["https://api.upstage.ai/v1", "http://127.0.0.1:8080/v1", "http://localhost/v1"])
+def test_settings_take_https_or_plain_http_to_a_loopback_host(make: MakeSettings, base_url: str) -> None:
+    make(base_url=base_url)
+
+
+@pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
+@pytest.mark.parametrize("timeout", [0.0, -1.0, math.nan, math.inf])
+def test_settings_refuse_a_timeout_that_is_not_a_finite_number_above_zero(make: MakeSettings, timeout: float) -> None:
+    with pytest.raises(ValueError, match="timeout must be a finite number"):
+        make(timeout=timeout)
+
+
+def test_llm_settings_refuse_an_empty_model() -> None:
+    with pytest.raises(ValueError, match="model is empty"):
+        LlmSettings(api_key="test-key", budget_usd=None, model="")
