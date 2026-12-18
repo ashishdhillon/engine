@@ -200,8 +200,9 @@ class SolarLlm:
             case RateLimited():
                 raise LlmUnavailableError("llm_rate_limited", f"429 after {MAX_RETRIES} retries")
             case ErrorStatus(status, body):
-                # The body tells a bad key from a schema rejection, so it goes to the log only.
-                log.warning("LLM HTTP %d: %s", status, body[:200].decode(errors="replace"))
+                # The body can quote the input, and a log line is out of reach of a targeted delete, so only its
+                # length is logged.
+                log.warning("LLM HTTP %d (%d-byte body)", status, len(body))
                 raise LlmUnavailableError("llm_error", f"HTTP {status}")
             case SentAndLost(cause):
                 # The provider may have finished and billed it, so charge the reservation.

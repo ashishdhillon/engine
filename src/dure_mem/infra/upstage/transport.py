@@ -174,11 +174,20 @@ def send[T](
         return NeverSent(e) if _never_sent(e) else SentAndLost(e)
     match resp.status:
         case HTTPStatus.OK:
-            return read(resp.body)
+            return _read(read, resp.body)
         case HTTPStatus.TOO_MANY_REQUESTS:
             return RateLimited()
         case status:
             return ErrorStatus(status, resp.body)
+
+
+def _read[T](read: Callable[[bytes], T | Unreadable], body: bytes) -> T | Unreadable:
+    """read(body), with any exception it raises turned into Unreadable, so a body no reader foresaw, such as JSON
+    nested deep enough to raise RecursionError, still fails as a paid, unreadable 200 and not past the port."""
+    try:
+        return read(body)
+    except Exception as e:  # noqa: BLE001 - any failure to read a paid 200 is an unreadable answer
+        return Unreadable(f"envelope: {type(e).__name__}")
 
 
 def _post_until_not_limited(
