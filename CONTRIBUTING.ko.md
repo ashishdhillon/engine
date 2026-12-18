@@ -22,7 +22,9 @@ English: [CONTRIBUTING.md](CONTRIBUTING.md). 영어 문서가 기준입니다. �
 
 ## 개발
 
-Python 3.12 이상, [uv](https://docs.astral.sh/uv/), pgvector 확장을 설치한 PostgreSQL이 필요합니다. 저장소는 uv 프로젝트 `dure-mem` 하나입니다.
+Python 3.14, [uv](https://docs.astral.sh/uv/), pgvector 확장을 설치한 PostgreSQL이 필요합니다. 저장소는 uv 프로젝트 `dure-mem` 하나입니다.
+
+Python은 3.14만 지원합니다. 엔진은 텍스트를 해시하기 전에 실행 중인 Python의 Unicode 데이터로 정규화하므로, 다른 Python 마이너 버전에서는 저장된 해시가 일치하지 않을 수 있습니다.
 
 ```bash
 uv sync                 # 개발 도구 설치

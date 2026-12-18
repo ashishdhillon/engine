@@ -24,8 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Every Python the package classifiers name, against each supported server.
-        python: ["3.12", "3.13", "3.14"]
+        # Each supported PostgreSQL image. uv installs the Python that .python-version names, as in the lint job.
         pg: ["0.8.7-pg16", "0.8.7-pg17"]
     env:
       # conftest fails instead of skipping the database tests when CI is set and this is missing. The user,
@@ -38,8 +37,6 @@ jobs:
         env:
           DURE_PG_TAG: ${{ matrix.pg }}
       - uses: astral-sh/setup-uv@v6
-        with:
-          python-version: ${{ matrix.python }}
       - run: uv sync --locked
       - run: uv run pytest -n auto
 
