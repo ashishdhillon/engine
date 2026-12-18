@@ -5,7 +5,7 @@ from collections import Counter
 
 import pytest
 
-from dure_mem.domain.terms import doc_len, index_terms
+from dure_mem.domain.terms import doc_len, index_terms, passage_text
 
 
 @pytest.mark.parametrize("text", ["", "   ", "\n\t ", "!?.,-_", "\u3000"])
@@ -52,3 +52,17 @@ def test_underscore_separates_terms():
 
 def test_doc_len_counts_every_occurrence():
     assert doc_len(Counter({"a": 2, "b": 1})) == 3
+
+
+def test_a_passage_is_the_claim_then_one_line_per_condition_in_order():
+    conditions = [("env", "prod"), ("region", "eu")]
+    assert passage_text("Deploys freeze on Fridays", conditions) == "Deploys freeze on Fridays\nenv: prod\nregion: eu"
+    assert passage_text("Deploys freeze on Fridays", []) == "Deploys freeze on Fridays"
+
+
+def test_condition_order_and_values_change_the_passage():
+    claim = "Deploys freeze on Fridays"
+    base = passage_text(claim, [("env", "prod"), ("region", "eu")])
+    assert passage_text(claim, [("region", "eu"), ("env", "prod")]) != base
+    assert passage_text(claim, [("env", "dev"), ("region", "eu")]) != base
+    assert index_terms(base) - index_terms(claim) == Counter({"env": 1, "prod": 1, "region": 1, "eu": 1})

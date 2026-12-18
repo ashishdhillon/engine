@@ -14,7 +14,7 @@ from dure_mem.domain.models import CallerPrincipal, InternalCapability
 from dure_mem.errors import StoreAccessError
 from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.pool import Pool
-from dure_mem.infra.postgres.repos import PgKnowledge, PgReleases
+from dure_mem.infra.postgres.repos import PgEmbedCache, PgKnowledge, PgReleases, PgRevisionIndex
 from dure_mem.infra.postgres.session import Session, store_error
 
 # The settings a repository may change for one transaction. The caller's org, team and principal reach SQL
@@ -34,6 +34,8 @@ class PgUnitOfWork:
         self._internal_capability: InternalCapability | None = internal_capability
         self._releases: PgReleases = PgReleases(session)
         self._knowledge: PgKnowledge = PgKnowledge(session)
+        self._embed_cache: PgEmbedCache = PgEmbedCache(session)
+        self._index: PgRevisionIndex = PgRevisionIndex(session)
 
     @property
     def caller(self) -> CallerPrincipal:
@@ -54,6 +56,14 @@ class PgUnitOfWork:
     @property
     def knowledge(self) -> PgKnowledge:
         return self._knowledge
+
+    @property
+    def embed_cache(self) -> PgEmbedCache:
+        return self._embed_cache
+
+    @property
+    def index(self) -> PgRevisionIndex:
+        return self._index
 
     def commit_release_lock(self) -> int:
         return self._releases.lock_current()

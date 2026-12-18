@@ -106,4 +106,15 @@ REGISTRY: tuple[Entry, ...] = (
         allowed_callers=frozenset(),
         tests=("tests/test_db_role.py",),
     ),
+    Entry(
+        path="infra/postgres/embedding_check.py",
+        allows=frozenset({"raw_sql"}),
+        reason=(
+            "The startup check that every stored revision vector belongs to the configured embedding model. It runs"
+            " before any request, so there is no caller to bind a unit of work to. It reads model names and row"
+            " counts across all orgs, never a text or a vector."
+        ),
+        allowed_callers=frozenset(),
+        tests=("tests/test_embed_index.py",),
+    ),
 )

@@ -1,4 +1,8 @@
-"""The terms a passage is indexed by for keyword search, and its length in terms.
+"""The text a revision is indexed by, the terms it is indexed by for keyword search, and its length in terms.
+
+passage_text builds the one text that is both embedded and split into terms. Judging embeds it before a revision
+exists and caches the vector under its HMAC; confirming looks the vector up by the same HMAC. Both must build the
+text here, or the lookup at confirm would never find what judging cached.
 
 revision_terms stores what index_terms gives for a revision, and a search query must be split by the same function,
 or a stored term and a query term for the same word would never meet.
@@ -16,6 +20,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Iterable
 
 from dure_mem.domain.text_norm import nfc
 
@@ -23,6 +28,15 @@ from dure_mem.domain.text_norm import nfc
 _HANGUL = "\uac00-\ud7a3"
 _RUN = re.compile(rf"[{_HANGUL}]+|[^\W_{_HANGUL}]+")
 _HANGUL_RUN = re.compile(rf"[{_HANGUL}]+")
+
+
+def passage_text(claim_text: str, conditions: Iterable[tuple[str, str]]) -> str:
+    """The claim, then one line "key: value" for each condition, in the order given.
+
+    The conditions are part of what a revision says, so two claims that differ only in a condition get different
+    vectors and different terms. The order is the stored order: a different order is a different text.
+    """
+    return "\n".join([claim_text, *(f"{key}: {value}" for key, value in conditions)])
 
 
 def _pieces(run: str) -> list[str]:

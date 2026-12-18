@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from types import MappingProxyType
 from typing import Literal
 
 # What the pipeline does next depends on the reason, so it is a closed set.
@@ -25,6 +26,18 @@ class DbRoleError(Exception):
         # A copy, so the caller changing its list later does not change this error.
         self.problems: tuple[str, ...] = tuple(problems)
         super().__init__("unsafe database role: " + "; ".join(self.problems))
+
+
+class EmbeddingModelError(Exception):
+    """Stored revision vectors belong to a model other than the configured one, so search would compare vectors
+    of different models and startup stops. counts maps each other model to its number of revisions."""
+
+    def __init__(self, configured: str, counts: Mapping[str, int]) -> None:
+        self.configured: str = configured
+        # A copy, so the caller changing its mapping later does not change this error.
+        self.counts: Mapping[str, int] = MappingProxyType(dict(counts))
+        found = ", ".join(f"{model} ({n} revisions)" for model, n in sorted(self.counts.items()))
+        super().__init__(f"stored vectors belong to {found}, not the configured {configured}; embed them again first")
 
 
 class LlmUnavailableError(Exception):
@@ -72,6 +85,12 @@ class LockTimeoutError(StoreError):
     its block ends, so running the request again is safe, in a write transaction too."""
 
     retryable: bool = True
+
+
+class IndexInputMissingError(StoreError):
+    """A revision cannot be indexed at confirm because embed_cache holds no vector for its passage under the given
+    model. The confirming transaction cannot commit. The caller embeds the passage outside a transaction, puts the
+    vector in the cache and confirms again; running the same confirm again unchanged fails the same way."""
 
 
 class CommitRefusedError(StoreError):

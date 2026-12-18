@@ -49,11 +49,11 @@ def _public_tables(conn: Connection) -> list[str]:
     return [str(name) for (name,) in rows]
 
 
-def test_001_applies_twice_to_an_empty_database(empty_db: DbUnderTest) -> None:
+def test_migrations_apply_twice_to_an_empty_database(empty_db: DbUnderTest) -> None:
     with psycopg.connect(empty_db.migrator_url) as conn:
-        assert apply_migrations(conn, SQL_DIR) == ["001_init_v0_1.sql"]
+        assert apply_migrations(conn, SQL_DIR) == ["001_init_v0_1.sql", "002_embedding_model.sql"]
         first = _public_tables(conn)
-        assert apply_migrations(conn, SQL_DIR) == ["001_init_v0_1.sql"]
+        assert apply_migrations(conn, SQL_DIR) == ["001_init_v0_1.sql", "002_embedding_model.sql"]
         second = _public_tables(conn)
     assert "releases" in first
     assert second == first
