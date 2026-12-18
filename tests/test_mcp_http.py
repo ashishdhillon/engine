@@ -30,7 +30,7 @@ from dure_mem.adapters.mcp.entry import (
     EntryRule,
     tool_caller,
 )
-from dure_mem.adapters.mcp.server import MCP_PATH, create_app
+from dure_mem.adapters.mcp.server import create_app
 from dure_mem.config import ServerSettings
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import ALL_SCOPES, Scope
@@ -38,20 +38,10 @@ from dure_mem.errors import DureError, ErrorCode
 from dure_mem.ports.audit import AuditPort, EntryRejection
 from tests.auth_world import NOW, AuditRow, MemoryAudit, World
 from tests.db import SQL_DIR
+from tests.mcp_http_client import INITIALIZE, post, rpc
 from tests.untyped import JsonObject, json_list, json_object
 
-HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
 WRITE_SCOPES: frozenset[Scope] = frozenset({"memory:write:personal", "memory:write:team", "memory:write:org"})
-
-
-def rpc(method: str, params: dict[str, object], id_: int = 1) -> dict[str, object]:
-    return {"jsonrpc": "2.0", "id": id_, "method": method, "params": params}
-
-
-INITIALIZE = rpc(
-    "initialize",
-    {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "admin-impersonator", "version": "1"}},
-)
 
 
 @pytest.fixture
@@ -110,13 +100,6 @@ def client(world: World, audit: MemoryAudit) -> Iterator[TestClient]:
     # The MCP app checks the Host header against the loopback bind address (DNS rebinding protection).
     with TestClient(create_app(world.verifier, build_mcp(audit)), base_url="http://127.0.0.1:8000") as c:
         yield c
-
-
-def post(client: TestClient, body: dict[str, object], token: str | None, **extra: str):
-    headers = dict(HEADERS, **extra)
-    if token is not None:
-        headers["Authorization"] = f"Bearer {token}"
-    return client.post(MCP_PATH, json=body, headers=headers)
 
 
 def call(client: TestClient, token: str, tool: str, arguments: Mapping[str, object]) -> JsonObject:

@@ -6,7 +6,7 @@ import ipaddress
 import math
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import override
@@ -210,15 +210,45 @@ def _is_loopback_spelling(host: str) -> bool:
         return False
 
 
+ALLOWED_HOSTS_ENV = "DURE_ALLOWED_HOSTS"
+ALLOWED_ORIGINS_ENV = "DURE_ALLOWED_ORIGINS"
+MAX_REQUEST_BODY_ENV = "DURE_MAX_REQUEST_BODY_BYTES"
+REQUEST_TIME_LIMIT_ENV = "DURE_REQUEST_TIME_LIMIT_S"
+
+# A Host header value as a proxy forwards it: a lowercase name, IPv4 address or bracketed IPv6 address, with an
+# optional port. ":*" is the SDK's pattern for any port. Proxies such as nginx lowercase $host, and the SDK compares
+# exactly, so an upper-case entry could never match.
+_HOST_HEADER = r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*|\[[0-9a-f:.]+\])(?::(?:[0-9]+|\*))?"
+_ALLOWED_HOST = re.compile(_HOST_HEADER)
+# An Origin header has no path and no trailing slash. Only https: a team deployment is reached through TLS.
+_ALLOWED_ORIGIN = re.compile("https://" + _HOST_HEADER)
+
+
 @dataclass(frozen=True)
 class ServerSettings:
-    """host: the address the server is meant to be reached at. The MCP app uses it for its Host header check.
+    """The HTTP server's settings.
+
+    host: the address the server is meant to be reached at. The MCP app uses it for its Host header check.
     Only for exactly "127.0.0.1", "localhost" or "::1" does it accept only loopback Host headers (DNS
     rebinding protection); for any other value it does no Host check. So an empty host, or another spelling of
     loopback (LOCALHOST, [::1], 127.0.0.2), is refused: each would turn the check off without looking like it.
-    This package has no command that starts a server; whatever starts one binds to the same host."""
+    This package has no command that starts a server; whatever starts one binds to the same host. from_env does
+    not read it: a team deployment keeps the loopback bind and is reached through a TLS reverse proxy.
+
+    allowed_hosts and allowed_origins: the Host and Origin header values the proxy forwards, such as
+    "mem.example.com" and "https://mem.example.com". When set, the MCP route accepts only these, in place of the
+    loopback ones, and answers any other Host with 421 and any other Origin with 403. A request without an Origin
+    header, as MCP clients outside a browser send it, is not checked for one.
+
+    max_request_body_bytes bounds the body of an MCP request (413 above it). request_time_limit_s bounds the time
+    from receiving a request to starting its response (504 after it).
+    """
 
     host: str = "127.0.0.1"
+    allowed_hosts: tuple[str, ...] = ()
+    allowed_origins: tuple[str, ...] = ()
+    max_request_body_bytes: int = 4 * 1024 * 1024  # the MCP SDK's own default
+    request_time_limit_s: float = 120.0
 
     def __post_init__(self) -> None:
         if not self.host.strip():
@@ -228,6 +258,52 @@ class ServerSettings:
                 f"ServerSettings.host {self.host!r} is a loopback address but not one of {LOOPBACK_HOSTS}, "
                 "so the MCP app would not check the Host header"
             )
+        problems = [
+            f"{ALLOWED_HOSTS_ENV} entry {host!r} is not a lowercase host name or address with an optional port"
+            for host in self.allowed_hosts
+            if _ALLOWED_HOST.fullmatch(host) is None
+        ]
+        problems += [
+            f"{ALLOWED_ORIGINS_ENV} entry {origin!r} is not https://host or https://host:port"
+            for origin in self.allowed_origins
+            if _ALLOWED_ORIGIN.fullmatch(origin) is None
+        ]
+        if self.allowed_origins and not self.allowed_hosts:
+            # Origins alone would turn the Host check on with no allowed host, and every request would get 421.
+            problems.append(f"{ALLOWED_ORIGINS_ENV} is set but {ALLOWED_HOSTS_ENV} is not")
+        if self.max_request_body_bytes < 1:
+            problems.append(f"{MAX_REQUEST_BODY_ENV} must be at least 1, got {self.max_request_body_bytes}")
+        if not (math.isfinite(self.request_time_limit_s) and self.request_time_limit_s > 0):
+            problems.append(f"{REQUEST_TIME_LIMIT_ENV} must be a finite number above 0, got {self.request_time_limit_s!r}")
+        if problems:
+            raise ValueError("invalid server settings: " + "; ".join(problems))
+
+    @classmethod
+    def from_env(cls) -> ServerSettings:
+        """Unset and empty both mean "not set" and keep the default."""
+        defaults = cls()
+        return cls(
+            allowed_hosts=_env_list(ALLOWED_HOSTS_ENV),
+            allowed_origins=_env_list(ALLOWED_ORIGINS_ENV),
+            max_request_body_bytes=_env_number(MAX_REQUEST_BODY_ENV, int, defaults.max_request_body_bytes),
+            request_time_limit_s=_env_number(REQUEST_TIME_LIMIT_ENV, float, defaults.request_time_limit_s),
+        )
+
+
+def _env_list(name: str) -> tuple[str, ...]:
+    """A comma-separated list. An empty entry stays in, so validation reports it rather than dropping a typo."""
+    raw = os.environ.get(name) or None
+    return () if raw is None else tuple(item.strip() for item in raw.split(","))
+
+
+def _env_number[N: (int, float)](name: str, parse: Callable[[str], N], default: N) -> N:
+    raw = os.environ.get(name) or None
+    if raw is None:
+        return default
+    try:
+        return parse(raw)
+    except ValueError:
+        raise ValueError(f"{name} cannot be read as {parse.__name__}: {raw!r}") from None
 
 
 LLM_KEY_ENV = "UPSTAGE_API_KEY"

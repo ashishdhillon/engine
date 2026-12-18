@@ -1,7 +1,8 @@
 """DbUrl parses a connection string once and shows it without the password. The settings objects hold one,
 and refuse an empty URL, however it was given, and one libpq may read differently from how it is written.
 LlmSettings refuses an empty or unsendable key and a budget that is not a finite non-negative number, and hides
-the key."""
+the key. ServerSettings reads the deployment host, origin and request limits, keeps the loopback bind and refuses a
+value that could never match or would turn a limit off."""
 
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from dure_mem.config import (
     DbUrl,
     LlmSettings,
     OperatorSettings,
+    ServerSettings,
     llm_api_key_problem,
 )
 
@@ -304,3 +306,127 @@ def test_llm_settings_refuse_an_org_concurrency_limit_below_one(limit: int) -> N
 def test_llm_settings_refuse_a_key_concurrency_limit_below_one(limit: int) -> None:
     with pytest.raises(ValueError, match="max_concurrent_per_key"):
         _ = LlmSettings(api_key="test-key", budget_usd=None, max_concurrent_per_key=limit)
+
+
+SERVER_ENV = ("DURE_ALLOWED_HOSTS", "DURE_ALLOWED_ORIGINS", "DURE_MAX_REQUEST_BODY_BYTES", "DURE_REQUEST_TIME_LIMIT_S")
+
+
+@pytest.fixture
+def server_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    for name in SERVER_ENV:
+        monkeypatch.delenv(name, raising=False)
+    return monkeypatch
+
+
+@pytest.fixture
+def deployed_env(server_env: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    server_env.setenv("DURE_ALLOWED_HOSTS", "mem.example.com, mem2.example.com")
+    server_env.setenv("DURE_ALLOWED_ORIGINS", "https://mem.example.com")
+    server_env.setenv("DURE_MAX_REQUEST_BODY_BYTES", "1048576")
+    server_env.setenv("DURE_REQUEST_TIME_LIMIT_S", "30")
+    return server_env
+
+
+def test_server_settings_default_to_loopback_no_deployment_host_4_mib_and_120_seconds() -> None:
+    settings = ServerSettings()
+    assert (settings.host, settings.allowed_hosts, settings.allowed_origins) == ("127.0.0.1", (), ())
+    assert (settings.max_request_body_bytes, settings.request_time_limit_s) == (4_194_304, 120.0)
+
+
+@pytest.mark.parametrize("value", [None, ""], ids=["unset", "empty"])
+def test_server_from_env_without_the_variables_keeps_the_defaults(
+    server_env: pytest.MonkeyPatch, value: str | None
+) -> None:
+    if value is not None:
+        for name in SERVER_ENV:
+            server_env.setenv(name, value)
+    assert ServerSettings.from_env() == ServerSettings()
+
+
+def test_server_from_env_reads_the_deployment_hosts(deployed_env: pytest.MonkeyPatch) -> None:
+    assert ServerSettings.from_env().allowed_hosts == ("mem.example.com", "mem2.example.com")
+
+
+def test_server_from_env_reads_the_deployment_origins(deployed_env: pytest.MonkeyPatch) -> None:
+    assert ServerSettings.from_env().allowed_origins == ("https://mem.example.com",)
+
+
+def test_server_from_env_reads_the_request_limits(deployed_env: pytest.MonkeyPatch) -> None:
+    settings = ServerSettings.from_env()
+    assert (settings.max_request_body_bytes, settings.request_time_limit_s) == (1_048_576, 30.0)
+
+
+def test_server_from_env_keeps_the_loopback_bind_on_a_deployment(deployed_env: pytest.MonkeyPatch) -> None:
+    assert ServerSettings.from_env().host == "127.0.0.1"
+
+
+@pytest.mark.parametrize("value", ["4MiB", "1.5", "lots"])
+def test_server_from_env_names_a_body_size_that_is_not_a_whole_number(
+    server_env: pytest.MonkeyPatch, value: str
+) -> None:
+    server_env.setenv("DURE_MAX_REQUEST_BODY_BYTES", value)
+    with pytest.raises(ValueError, match="DURE_MAX_REQUEST_BODY_BYTES"):
+        ServerSettings.from_env()
+
+
+@pytest.mark.parametrize("value", ["fast", "30s"])
+def test_server_from_env_names_a_time_limit_that_is_not_a_number(server_env: pytest.MonkeyPatch, value: str) -> None:
+    server_env.setenv("DURE_REQUEST_TIME_LIMIT_S", value)
+    with pytest.raises(ValueError, match="DURE_REQUEST_TIME_LIMIT_S"):
+        ServerSettings.from_env()
+
+
+@pytest.mark.parametrize("size", [0, -1])
+def test_server_settings_refuse_a_body_size_below_one_byte(size: int) -> None:
+    with pytest.raises(ValueError, match="DURE_MAX_REQUEST_BODY_BYTES"):
+        _ = ServerSettings(max_request_body_bytes=size)
+
+
+@pytest.mark.parametrize("limit", [0.0, -1.0, float("nan"), float("inf")])
+def test_server_settings_refuse_a_time_limit_that_is_not_finite_and_above_zero(limit: float) -> None:
+    with pytest.raises(ValueError, match="DURE_REQUEST_TIME_LIMIT_S"):
+        _ = ServerSettings(request_time_limit_s=limit)
+
+
+@pytest.mark.parametrize("host", ["mem.example.com", "mem.example.com:8443", "mem.example.com:*", "10.0.0.5", "[2001:db8::1]:443"])
+def test_server_settings_accept_a_host_header_value(host: str) -> None:
+    assert ServerSettings(allowed_hosts=(host,)).allowed_hosts == (host,)
+
+
+# Each can never equal a Host header the proxy forwards, so every request would get 421.
+@pytest.mark.parametrize(
+    "host",
+    ["", "Mem.example.com", "https://mem.example.com", "mem.example.com/", "mem example.com", "*", "*.example.com", "mem.example.com:"],
+)
+def test_server_settings_refuse_an_allowed_host_that_cannot_match_a_host_header(host: str) -> None:
+    with pytest.raises(ValueError, match="DURE_ALLOWED_HOSTS"):
+        _ = ServerSettings(allowed_hosts=(host,))
+
+
+@pytest.mark.parametrize("origin", ["https://mem.example.com", "https://mem.example.com:8443"])
+def test_server_settings_accept_an_https_origin(origin: str) -> None:
+    settings = ServerSettings(allowed_hosts=("mem.example.com",), allowed_origins=(origin,))
+    assert settings.allowed_origins == (origin,)
+
+
+# Plain http would put the token on the network in clear; the others can never equal an Origin header.
+@pytest.mark.parametrize(
+    "origin",
+    ["http://mem.example.com", "mem.example.com", "https://mem.example.com/", "https://mem.example.com/mcp", "HTTPS://mem.example.com"],
+)
+def test_server_settings_refuse_an_origin_that_is_not_an_https_origin(origin: str) -> None:
+    with pytest.raises(ValueError, match="DURE_ALLOWED_ORIGINS"):
+        _ = ServerSettings(allowed_hosts=("mem.example.com",), allowed_origins=(origin,))
+
+
+def test_server_settings_refuse_origins_without_hosts() -> None:
+    """With an explicit Host check and no allowed host, every request would get 421."""
+    with pytest.raises(ValueError, match="DURE_ALLOWED_HOSTS"):
+        _ = ServerSettings(allowed_origins=("https://mem.example.com",))
+
+
+def test_server_settings_list_every_problem_at_once() -> None:
+    with pytest.raises(ValueError) as caught:
+        _ = ServerSettings(max_request_body_bytes=0, request_time_limit_s=0.0)
+    assert "DURE_MAX_REQUEST_BODY_BYTES" in str(caught.value)
+    assert "DURE_REQUEST_TIME_LIMIT_S" in str(caught.value)
