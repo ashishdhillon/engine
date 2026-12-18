@@ -6,8 +6,10 @@ import json
 import logging
 import math
 import re
+import threading
 import urllib.error
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import cast
@@ -24,7 +26,7 @@ from dure_mem.infra.upstage.embedder import SolarEmbedder
 from dure_mem.infra.upstage.llm_client import SolarLlm, hmac_sha256
 from dure_mem.infra.upstage.pricing import BudgetGuard, PriceBand
 from dure_mem.infra.upstage.slots import CallSlots
-from dure_mem.infra.upstage.transport import HttpResponse
+from dure_mem.infra.upstage.transport import HttpResponse, Transport
 from dure_mem.ports.embedder import EMBEDDING_DIM, EmbedderPort, Vector
 from dure_mem.ports.ledger import LedgerRow
 from tests.db import SQL_DIR
@@ -549,6 +551,142 @@ def test_a_price_table_without_a_band_for_now_fails_at_startup(monkeypatch: pyte
             prompt_hmac=PROMPT_HMAC,
             clock=lambda: NOW,
         )
+
+
+# Solar: slots
+
+
+class Gate:
+    """Transport that holds every request until released. The org rides in the input text."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.arrived = threading.Semaphore(0)
+
+    def __call__(self, url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        self.arrived.release()
+        _ = self.release.wait(5)
+        # A reported count far below the estimate, so a finished request leaves room for the next reservation.
+        return ok([unit(0)], model=QUERY, usage={"prompt_tokens": 1})
+
+
+def gated(
+    transport: Transport,
+    slots: CallSlots,
+    *,
+    budget: BudgetGuard | None = None,
+    ledger: Callable[[LedgerRow], None] = lambda row: None,
+) -> SolarEmbedder:
+    return SolarEmbedder(
+        EmbedSettings("test-key"),
+        budget=BudgetGuard(None) if budget is None else budget,
+        slots=slots,
+        prompt_hmac=PROMPT_HMAC,
+        ledger=ledger,
+        transport=transport,
+        clock=lambda: NOW,
+    )
+
+
+def start_queries(solar: SolarEmbedder, orgs: list[str]) -> list[Future[object]]:
+    pool = ThreadPoolExecutor(max_workers=len(orgs))
+    futures: list[Future[object]] = [
+        pool.submit(solar.embed_query, org, scope=ScopeRef(org, "team", "t")) for org in orgs
+    ]
+    pool.shutdown(wait=False)
+    return futures
+
+
+def test_an_embedding_waits_for_a_free_key_slot():
+    gate = Gate()
+    solar = gated(gate, CallSlots(per_org=4, per_key=1))
+    futures = start_queries(solar, ["org-a", "org-b"])
+    assert gate.arrived.acquire(timeout=5)
+    assert not gate.arrived.acquire(timeout=0.2)  # org-b waits for the one key slot
+    gate.release.set()
+    assert [f.exception(timeout=10) for f in futures] == [None, None]
+
+
+def test_an_embedding_waiting_for_a_key_slot_holds_no_reservation():
+    """With one key slot and a cap that fits one request at a time, the waiting request reserves nothing, so it is
+    not refused and runs once the first is done."""
+    probe_budget = BudgetGuard(None)
+    reserved: list[float] = []
+
+    def measuring(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        reserved.append(probe_budget.reserved_usd)
+        return ok([unit(0)], model=QUERY)
+
+    _ = gated(measuring, CallSlots(per_org=1, per_key=1), budget=probe_budget).embed_query("org-1", scope=SCOPE)
+    (one_request,) = reserved
+
+    gate = Gate()
+    budget = BudgetGuard(one_request * 1.5)
+    solar = gated(gate, CallSlots(per_org=4, per_key=1), budget=budget)
+    futures = start_queries(solar, ["org-1", "org-2"])
+    assert gate.arrived.acquire(timeout=5)
+    assert not gate.arrived.acquire(timeout=0.2)
+    assert budget.reserved_usd == pytest.approx(one_request)
+    gate.release.set()
+    assert [f.exception(timeout=10) for f in futures] == [None, None]
+
+
+def test_a_slow_ledger_write_does_not_hold_the_key_slot():
+    """The ledger row is written after the slots are released: with one key slot, another org's request is sent
+    while the first request's sink is still writing."""
+    in_sink = threading.Event()
+    leave_sink = threading.Event()
+    sent: list[bytes] = []
+
+    def blocking_sink(row: LedgerRow) -> None:
+        if row.org_id == "org-a":
+            in_sink.set()
+            assert leave_sink.wait(5)
+
+    def transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        sent.append(body)
+        return ok([unit(0)], model=QUERY)
+
+    solar = gated(transport, CallSlots(per_org=4, per_key=1), ledger=blocking_sink)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(solar.embed_query, "q", scope=ScopeRef("org-a", "team", "t"))
+        assert in_sink.wait(5)
+        second = pool.submit(solar.embed_query, "q", scope=ScopeRef("org-b", "team", "t"))
+        try:
+            _ = second.result(timeout=2)
+            assert len(sent) == 2
+        finally:
+            leave_sink.set()
+        _ = first.result(timeout=5)
+
+
+def test_an_llm_call_waits_for_the_key_slot_an_embedding_holds():
+    """The LLM and the embedder on one API key share one CallSlots, so they share its per-key limit."""
+    shared = CallSlots(per_org=4, per_key=1)
+    gate = Gate()
+    solar = gated(gate, shared)
+    llm_sent = threading.Event()
+
+    def llm_transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        llm_sent.set()
+        return HttpResponse(500, {}, b"")
+
+    llm = SolarLlm(
+        LlmSettings("test-key", budget_usd=None),
+        prompt_hmac=PROMPT_HMAC,
+        transport=llm_transport,
+        clock=lambda: NOW,
+        slots=shared,
+    )
+    (embedding,) = start_queries(solar, ["org-a"])
+    assert gate.arrived.acquire(timeout=5)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        call = pool.submit(llm.extract_claims, "text", previous_text=None, scope=ScopeRef("org-b", "team", "t"))
+        assert not llm_sent.wait(0.2)  # the LLM call waits for the key slot the embedding holds
+        gate.release.set()
+        assert llm_sent.wait(5)
+        assert isinstance(call.exception(timeout=5), LlmUnavailableError)
+    assert embedding.exception(timeout=5) is None
 
 
 def test_a_clock_without_a_timezone_is_refused():
