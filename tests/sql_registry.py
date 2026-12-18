@@ -78,6 +78,18 @@ REGISTRY: tuple[Entry, ...] = (
         tests=("tests/test_operator_cli.py",),
     ),
     Entry(
+        path="infra/postgres/usage_ledger.py",
+        allows=frozenset({"raw_sql"}),
+        reason=(
+            "The ledger sink for paid model calls. A model adapter writes the row after the call, with no caller"
+            " in hand, so it cannot be a unit of work bound to one. It inserts one llm_usage_ledger row per call"
+            " with the app role, in a transaction of its own; the row's org and scope are those of the call, and"
+            " it reads no rows."
+        ),
+        allowed_callers=frozenset(),
+        tests=("tests/test_usage_ledger.py",),
+    ),
+    Entry(
         path="infra/postgres/migrate.py",
         allows=frozenset({"raw_sql"}),
         reason="Applies sql/ with the migration role. It is not reachable from a request.",
