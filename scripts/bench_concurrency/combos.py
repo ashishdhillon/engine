@@ -6,8 +6,8 @@ from typing import Literal
 
 from scripts.bench_concurrency.latency import LatencyName
 
-Stage = Literal["stage1", "stage2", "timelimit"]
-STAGES: tuple[Stage, ...] = ("stage1", "stage2", "timelimit")
+Stage = Literal["stage1", "stage1-raised", "stage2", "timelimit"]
+STAGES: tuple[Stage, ...] = ("stage1", "stage1-raised", "stage2", "timelimit")
 
 # Stages 1 and 2: high enough that queueing for the LLM slots alone cannot reach it, so a 504 there is a stack
 # problem. The time-limit run uses a short limit on purpose.
@@ -46,6 +46,14 @@ STAGE1: tuple[Combination, ...] = tuple(
     for clients in (20, 80, 200)
 )
 
+# Stage 1 again with the thread limit raised, everything else unchanged: the plan allows raising the thread limit
+# where needed, and stage 1 at 40 threads fails only on threads.
+RAISED_THREADS = 200
+STAGE1_RAISED: tuple[Combination, ...] = tuple(
+    Combination("stage1-raised", c.latency, per_key=c.per_key, threads=RAISED_THREADS, pool=c.pool, clients=c.clients)
+    for c in STAGE1
+)
+
 STAGE2: tuple[Combination, ...] = tuple(
     Combination("stage2", "long", per_key=per_key, threads=threads, pool=pool, clients=clients)
     for per_key in (32, 128)
@@ -59,7 +67,12 @@ TIME_LIMIT: tuple[Combination, ...] = (
     Combination("timelimit", "long", per_key=8, threads=40, pool=10, clients=20, time_limit_s=TIME_LIMIT_RUN_S),
 )
 
-MATRIX: dict[Stage, tuple[Combination, ...]] = {"stage1": STAGE1, "stage2": STAGE2, "timelimit": TIME_LIMIT}
+MATRIX: dict[Stage, tuple[Combination, ...]] = {
+    "stage1": STAGE1,
+    "stage1-raised": STAGE1_RAISED,
+    "stage2": STAGE2,
+    "timelimit": TIME_LIMIT,
+}
 
 
 def by_name(name: str) -> Combination:

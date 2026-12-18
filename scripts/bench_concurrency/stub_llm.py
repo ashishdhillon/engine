@@ -5,7 +5,8 @@ an empty extraction. With --rate-429 a share of requests is answered 429 at once
 X-Upstage-RateLimit-Retry-After header the transport reads. Every request's start, end, status and bench request
 id go to a CSV log.
 
-    uv run python -m scripts.bench_concurrency.stub_llm --port 18469 --profile long --log stub.csv
+    uv run python -m scripts.bench_concurrency.stub_llm --port 18469 --profile long --log stub.csv \
+        --cpu-log stub_cpu.csv
 """
 
 import argparse
@@ -27,6 +28,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from dure_mem.infra.upstage.llm_client import PINNED_MODEL_ID
+from scripts.bench_concurrency.cpu import CpuRecorder
 from scripts.bench_concurrency.latency import PROFILES, LatencyProfile
 
 # The engine sends the bench request id inside the prompt text; see server.py.
@@ -128,8 +130,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--rate-429", type=float, default=0.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--log", type=Path, required=True)
+    parser.add_argument("--cpu-log", type=Path, required=True, help="this process's CPU time, once a second")
     args = parser.parse_args(argv)
-    with args.log.open("w", newline="", encoding="utf-8") as log:
+    with args.log.open("w", newline="", encoding="utf-8") as log, CpuRecorder(args.cpu_log):
         stub = StubLlm(PROFILES[args.profile], args.rate_429, random.Random(args.seed), log)
         uvicorn.run(build_app(stub), host="127.0.0.1", port=args.port, access_log=False, log_level="warning")
     return 0

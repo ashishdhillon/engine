@@ -6,7 +6,8 @@ call already sent then runs to its answer or the client timeout. Every call's st
 to a CSV; the report keeps the calls that started inside the measured window.
 
     uv run python -m scripts.bench_concurrency.loadgen --url http://127.0.0.1:18470/mcp --token-file token \\
-        --clients 20 --warmup 30 --measure 180 --timeout 150 --out requests.csv --meta loadgen.json
+        --clients 20 --warmup 30 --measure 180 --timeout 150 --out requests.csv --meta loadgen.json \
+        --cpu-log loadgen_cpu.csv
 """
 
 import argparse
@@ -21,6 +22,7 @@ from typing import cast
 
 import httpx2
 
+from scripts.bench_concurrency.cpu import CpuRecorder
 from scripts.bench_concurrency.probes import BENCH_ID_HEADER
 
 REQUEST_COLUMNS = ("request_id", "client", "start", "end", "http_status", "outcome", "llm")
@@ -130,8 +132,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--timeout", type=float, required=True, help="client timeout per call, in seconds")
     parser.add_argument("--out", required=True)
     parser.add_argument("--meta", required=True)
+    parser.add_argument("--cpu-log", type=Path, required=True, help="this process's CPU time, once a second")
     args = parser.parse_args(argv)
-    results, meta = asyncio.run(run(args))
+    with CpuRecorder(args.cpu_log):
+        results, meta = asyncio.run(run(args))
     with Path(args.out).open("w", newline="", encoding="utf-8") as out:
         writer = csv.writer(out)
         writer.writerow(REQUEST_COLUMNS)

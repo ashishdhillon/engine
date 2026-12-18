@@ -53,12 +53,15 @@ Instrumentation, in the server process only (`probes.py`):
 - an event log of each call's phases (arrival, token check start and end, tool start, reads done, slot wait, slot
   acquired and released, each stub attempt, ledger row committed, tool end, response status), by request id, in
   wall-clock time, with the durations above as values;
-- a sampler thread, once a second: OS threads and RSS of the process, peak RSS, pool size, available and waiting,
+- a sampler thread, once a second: OS threads, RSS and CPU time (user and system) of the process, peak RSS, pool size, available and waiting,
   slot waiters and holders, running tools, open HTTP requests, the anyio thread limiter (borrowed, waiting),
   the event loop's lag (a 50 ms sleep's overshoot, measured by a task) and the app role's connections in
   `pg_stat_activity`.
 
 The sampler is a plain thread and the lag probe a task, so neither uses a token of the limiter it measures.
+
+The stub and the load generator each record their own CPU time once a second too (`cpu.py`), so a run shows that
+neither was the limit.
 
 ## Settings per combination
 
@@ -73,7 +76,8 @@ The sampler is a plain thread and the lag probe a task, so neither uses a token 
 | 429s | off unless `--rate-429` is given; then that share of calls is answered 429 at once with `Retry-After: 1` and `X-Upstage-RateLimit-Retry-After-Requests` |
 
 The matrix is in `combos.py`: stage 1 (6), stage 2 (16) and the time-limit run (20 clients at today's settings,
-long latency, 5 s time limit).
+long latency, 5 s time limit). `stage1-raised` is stage 1 again with the thread limit at 200 and everything else
+unchanged; run it with `--stages stage1-raised`.
 
 ## Running it
 
@@ -103,7 +107,7 @@ runs to its answer. The report keeps the calls that started inside the window. T
 is running, no slot is held and no pooled connection is in use, and records when.
 
 Files of one run (`runs/<combination>/r<repeat>/`): `requests.csv` (load generator), `stub.csv` (fake LLM),
-`events.csv`, `samples.csv` and `loop_lag.csv` (server), `loadgen.json` (window), `run.json` (combination, org
+`events.csv`, `samples.csv` and `loop_lag.csv` (server), `stub_cpu.csv` and `loadgen_cpu.csv`, `loadgen.json` (window), `run.json` (combination, org
 layout, clock drift, drain time, exit codes, machine), `server.log`, `stub.log`, and `calls.csv`, which the report
 writes: one row per measured call, joined across the three logs by request id.
 
@@ -135,7 +139,12 @@ check and for the tool, the reads, the ledger write). For runs with 504s, it sho
 504, how many stub calls ended and ledger rows were committed after their call's 504, and how long the server took
 to drain after the load stopped.
 
-Stage 1 passes when all 6 combinations pass. Stage 2 passes when each (per-key limit, pool, clients) group passes at
+The CPU table gives each process's percent of one core per second (p50, p95, max) and the server's user and
+system seconds, inside the measured window. Postgres runs in Docker and is not included.
+
+Stage 1 passes when all 6 combinations pass. When `stage1-raised` has run, the report also applies the rule with
+the thread limit raised where needed in stage 1: each stage 1 combination passes at 40 or at 200 threads. It puts
+the two side by side. Stage 2 passes when each (per-key limit, pool, clients) group passes at
 one of its two thread limits, since the plan allows raising the thread limit where needed. The decision rule is
 the issue's, applied to those two results.
 

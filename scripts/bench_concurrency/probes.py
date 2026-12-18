@@ -3,8 +3,8 @@
 - Gauges count what is waiting or running now (slot waiters, running tools, open HTTP requests).
 - The event log records each bench request's phases by request id, with wall-clock times so they can be joined
   with the load generator's and the stub's logs.
-- A sampler thread writes one row per second: OS threads and RSS of the process, pool stats, gauges, the anyio
-  thread limiter, event-loop lag and the app role's connections in pg_stat_activity.
+- A sampler thread writes one row per second: OS threads, RSS and CPU time of the process, pool stats, gauges, the
+  anyio thread limiter, event-loop lag and the app role's connections in pg_stat_activity.
 - ProbeApp wraps the whole ASGI app: it sets anyio's thread limit, runs the loop-lag probe for the server's
   lifetime, and logs each request's arrival and response status.
 
@@ -32,6 +32,7 @@ from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from dure_mem.infra.postgres.pool import Pool
+from scripts.bench_concurrency.cpu import cpu_times
 
 SAMPLE_INTERVAL_S = 1.0
 LAG_INTERVAL_S = 0.05
@@ -56,6 +57,8 @@ SAMPLE_COLUMNS = (
     "pg_active",
     "pg_idle_in_tx",
     "pg_total",
+    "cpu_user_s",
+    "cpu_sys_s",
 )
 
 # The bench request id of the HTTP request being served, for code that runs in its worker threads.
@@ -200,6 +203,7 @@ class Probes:
             pg_active,
             pg_idle_in_tx,
             pg_total,
+            *(f"{seconds:.4f}" for seconds in cpu_times()),
         )
 
     async def probe_loop(self) -> None:

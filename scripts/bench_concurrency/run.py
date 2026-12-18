@@ -156,7 +156,7 @@ def _drive(spec: RunSpec) -> Outcome:
     with (out / "stub.log").open("wb") as stub_log, (out / "server.log").open("wb") as server_log:
         stub = subprocess.Popen(
             _module("stub_llm", "--port", STUB_PORT, "--profile", combo.latency, "--rate-429", spec.rate_429,
-                    "--seed", spec.repeat, "--log", out / "stub.csv"),
+                    "--seed", spec.repeat, "--log", out / "stub.csv", "--cpu-log", out / "stub_cpu.csv"),
             cwd=REPO, env=env, stdout=stub_log, stderr=subprocess.STDOUT,
         )  # fmt: skip
         server = subprocess.Popen(
@@ -174,7 +174,8 @@ def _drive(spec: RunSpec) -> Outcome:
                         spec.bench_dir / "token", "--clients", combo.clients, "--warmup", spec.window.warmup_s,
                         "--measure", spec.window.measure_s,
                         "--timeout", combo.time_limit_s + CLIENT_TIMEOUT_MARGIN_S,
-                        "--out", out / "requests.csv", "--meta", out / "loadgen.json"),
+                        "--out", out / "requests.csv", "--meta", out / "loadgen.json",
+                        "--cpu-log", out / "loadgen_cpu.csv"),
                 cwd=REPO, env=env, check=False,
             ).returncode  # fmt: skip
             drained_at = wait_drained(out / "samples.csv")

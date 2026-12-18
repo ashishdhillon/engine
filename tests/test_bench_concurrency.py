@@ -2,6 +2,7 @@
 how answers are classified and judged, and that the stub's answer reads as a Solar answer in the real adapter.
 No server, database or network."""
 
+import csv
 import json
 import math
 import random
@@ -18,7 +19,16 @@ from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.infra.postgres.pool import Pool
 from dure_mem.infra.upstage.llm_client import SolarLlm, hmac_sha256
 from dure_mem.infra.upstage.transport import HttpResponse
-from scripts.bench_concurrency.combos import MATRIX, STAGE1, STAGE2, TIME_LIMIT, Combination, by_name
+from scripts.bench_concurrency.combos import (
+    MATRIX,
+    STAGE1,
+    STAGE1_RAISED,
+    STAGE2,
+    TIME_LIMIT,
+    Combination,
+    by_name,
+)
+from scripts.bench_concurrency.cpu import CpuRecorder, core_percent
 from scripts.bench_concurrency.latency import PROFILES, Z_95, LatencyName, LatencyProfile
 from scripts.bench_concurrency.loadgen import classify
 from scripts.bench_concurrency.probes import Probes
@@ -30,6 +40,7 @@ from scripts.bench_concurrency.report import (
     call_row,
     decision,
     judge,
+    stage1_passes_with_raise,
     stage_passes,
     work_after_504,
 )
@@ -133,9 +144,47 @@ def test_plan_finishes_each_stage_before_the_next_and_caps_stage2_repeats() -> N
 
 
 def test_stages_get_a_time_limit_queueing_cannot_reach_and_the_org_limit_equals_the_key_limit() -> None:
-    for combo in (*STAGE1, *STAGE2):
+    for combo in (*STAGE1, *STAGE1_RAISED, *STAGE2):
         assert combo.time_limit_s == 900.0
     assert all(c.per_org == c.per_key for stage in MATRIX.values() for c in stage)
+
+
+def test_raised_stage1_differs_from_stage1_only_in_the_thread_limit() -> None:
+    assert len(STAGE1_RAISED) == len(STAGE1)
+    for base, raised in zip(STAGE1, STAGE1_RAISED, strict=True):
+        assert raised.threads == 200
+        assert (raised.latency, raised.per_key, raised.per_org, raised.pool, raised.clients, raised.time_limit_s) == (
+            base.latency,
+            base.per_key,
+            base.per_org,
+            base.pool,
+            base.clients,
+            base.time_limit_s,
+        )
+    assert STAGE1_RAISED[0].name == "stage1-raised-short-k8-t200-p10-c20"
+
+
+# ---- CPU
+
+
+def test_core_percent_is_cpu_seconds_over_wall_seconds_per_interval() -> None:
+    samples = [(0.0, 1.0, 0.5), (1.0, 1.5, 0.75), (3.0, 3.0, 1.25)]
+    assert core_percent(samples) == [75.0, 100.0]
+
+
+def test_core_percent_skips_an_interval_without_time() -> None:
+    assert core_percent([(1.0, 0.0, 0.0), (1.0, 1.0, 0.0)]) == []
+    assert core_percent([(1.0, 0.0, 0.0)]) == []
+
+
+def test_cpu_recorder_writes_cumulative_times_until_the_block_ends(tmp_path: Path) -> None:
+    path = tmp_path / "cpu.csv"
+    with CpuRecorder(path):
+        sum(i * i for i in range(200_000))
+    rows = list(csv.DictReader(path.open(encoding="utf-8")))
+    assert list(rows[0]) == ["t", "user_s", "system_s"]
+    assert len(rows) >= 1
+    assert float(rows[-1]["user_s"]) >= float(rows[0]["user_s"]) >= 0
 
 
 # ---- the stub as the engine sees it
@@ -315,6 +364,14 @@ def test_stage2_passes_when_each_group_passes_at_one_thread_limit() -> None:
         **{c: FAIL for c in STAGE2 if (c.per_key, c.pool, c.clients) == (32, 10, 200)},
     }
     assert stage_passes("stage2", one_group_fails) is False
+
+
+def test_stage1_with_the_raise_passes_when_each_combination_passes_at_one_thread_limit() -> None:
+    base_fails = {**dict.fromkeys(STAGE1, FAIL), **dict.fromkeys(STAGE1_RAISED, PASS)}
+    assert stage1_passes_with_raise(base_fails) is True
+    both_fail_once = {**base_fails, STAGE1_RAISED[2]: FAIL}
+    assert stage1_passes_with_raise(both_fail_once) is False
+    assert stage1_passes_with_raise(dict.fromkeys(STAGE1, PASS)) is None
 
 
 @pytest.mark.parametrize(
