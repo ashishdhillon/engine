@@ -1,8 +1,10 @@
 """Text rules that fix the bytes the engine hashes: NFC text, the form quotes are compared in, the content and
 quote digests, RFC 8785 canonical JSON and diff_hash.
 
-NFC follows the Unicode data of the running Python. Two runtimes give the same bytes for text whose code points
-both of them have assigned; a code point that only the newer one knows can come out differently.
+NFC follows the Unicode data of the running Python. The package supports one Python minor, 3.14, so every digest
+is taken with Unicode 16.0. Another minor brings other Unicode data: text whose code points both versions have
+assigned gives the same bytes, but a code point that only the newer one knows can come out differently. Moving to
+another minor therefore changes these rules, and a digest stored before the move may no longer match.
 
 Two errors are about the text itself: SurrogateError, and BlankQuoteError for a quote with nothing in it. The quote
 gate finds no blank quote, so a quote that passed it never raises BlankQuoteError. Every other error means that the

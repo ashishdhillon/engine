@@ -47,7 +47,7 @@ body:
     attributes:
       label: Environment
       description: Python version and operating system (see `uv run python --version` and `uname -orsm`).
-      placeholder: e.g. Python 3.12.6, macOS 15 arm64
+      placeholder: e.g. Python 3.14.4, macOS 15 arm64
     validations:
       required: false
 

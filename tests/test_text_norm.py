@@ -61,6 +61,26 @@ def test_the_surrogate_error_is_not_chained_to_the_library_error() -> None:
     assert ours.value.__cause__ is None
 
 
+def test_nfc_runs_on_unicode_16() -> None:
+    # Once its text is deleted, a stored digest cannot be taken again, so a Python with other Unicode data must not
+    # pass unnoticed.
+    assert unicodedata.unidata_version == "16.0.0"
+
+
+def test_nfc_orders_a_mark_that_unicode_16_assigned() -> None:
+    # Unicode 16.0 assigned U+0897. Older data does not know it and leaves it in front of the mark below.
+    arabic_pepet, combining_grave_below = chr(0x897), chr(0x316)
+    assert nfc("a" + arabic_pepet + combining_grave_below) == "a" + combining_grave_below + arabic_pepet
+
+
+def test_a_digest_over_a_unicode_16_mark_is_fixed() -> None:
+    # The 19 bytes hashed are the 12 of "dure.content", a zero byte, "a", then U+0316 and U+0897 in the order
+    # Unicode 16.0 puts them. Computed with openssl dgst -sha256 -hmac k, not with this code.
+    assert content_hmac(b"k", "a" + chr(0x897) + chr(0x316)).hex() == (
+        "bad4dc923761c1b8f7d1d4af950a2833ea0dc3c65ed70ea6e3ca9060f81a7352"
+    )
+
+
 # The Unicode White_Space property, listed one by one here and not as the ranges the code uses.
 WHITE_SPACE = [
     0x0009, 0x000A, 0x000B, 0x000C, 0x000D, 0x0020, 0x0085, 0x00A0, 0x1680,
