@@ -9,15 +9,18 @@ from scripts.bench_concurrency.latency import LatencyName
 Stage = Literal["stage1", "stage2", "timelimit"]
 STAGES: tuple[Stage, ...] = ("stage1", "stage2", "timelimit")
 
-# dure-serve's default (PR #67's ServerSettings.request_time_limit_s).
-DEFAULT_TIME_LIMIT_S = 120.0
+# Stages 1 and 2: high enough that queueing for the LLM slots alone cannot reach it, so a 504 there is a stack
+# problem. The time-limit run uses a short limit on purpose.
+DEFAULT_TIME_LIMIT_S = 900.0
 TIME_LIMIT_RUN_S = 5.0
+# Every client calls as one member of one org.
+ORGS = 1
 
 
 @dataclass(frozen=True)
 class Combination:
-    """One point of the matrix. The per-org LLM limit is set equal to the per-key limit, so the per-key limit is the
-    one that binds with the bench's single org."""
+    """One point of the matrix. The per-org LLM limit equals the per-key limit, so with the bench's single org the
+    per-key limit is the one that binds, not the per-org default of 4."""
 
     stage: Stage
     latency: LatencyName
@@ -26,6 +29,10 @@ class Combination:
     pool: int
     clients: int
     time_limit_s: float = DEFAULT_TIME_LIMIT_S
+
+    @property
+    def per_org(self) -> int:
+        return self.per_key
 
     @property
     def name(self) -> str:

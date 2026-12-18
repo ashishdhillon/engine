@@ -14,7 +14,7 @@ from typing import cast
 import pytest
 
 from dure_mem.config import LlmSettings
-from dure_mem.domain.models import ScopeRef
+from dure_mem.domain.models import CallerPrincipal, ScopeRef
 from dure_mem.infra.postgres.pool import Pool
 from dure_mem.infra.upstage.llm_client import SolarLlm, hmac_sha256
 from dure_mem.infra.upstage.transport import HttpResponse
@@ -22,9 +22,19 @@ from scripts.bench_concurrency.combos import MATRIX, STAGE1, STAGE2, TIME_LIMIT,
 from scripts.bench_concurrency.latency import PROFILES, Z_95, LatencyName, LatencyProfile
 from scripts.bench_concurrency.loadgen import classify
 from scripts.bench_concurrency.probes import Probes
-from scripts.bench_concurrency.report import RunMetrics, Verdict, decision, judge, stage_passes, work_after_504
+from scripts.bench_concurrency.report import (
+    NO_EVENTS,
+    RunMetrics,
+    Verdict,
+    call_events,
+    call_row,
+    decision,
+    judge,
+    stage_passes,
+    work_after_504,
+)
 from scripts.bench_concurrency.run import plan
-from scripts.bench_concurrency.server import CountedCallSlots
+from scripts.bench_concurrency.server import CURRENT_CALL, BenchCall, CountedCallSlots
 from scripts.bench_concurrency.stats import median, percentile
 from scripts.bench_concurrency.stub_llm import completion, request_id_of
 
@@ -113,11 +123,19 @@ def test_by_name_refuses_an_unknown_name() -> None:
         _ = by_name("stage3-short")
 
 
-def test_plan_runs_repeat_major_and_caps_stage2_repeats() -> None:
-    runs = plan(["stage1", "stage2", "timelimit"], repeats=3, stage2_repeats=2)
-    assert len(runs) == 6 * 3 + 16 * 2 + 1 * 3
-    assert [r for _, r in runs[:23]] == [1] * 23  # every combination once before any repeats
-    assert all(c.stage != "stage2" for c, r in runs if r == 3)
+def test_plan_finishes_each_stage_before_the_next_and_caps_stage2_repeats() -> None:
+    runs = plan(["stage1", "timelimit", "stage2"], repeats=3, stage2_repeats=2)
+    assert len(runs) == 6 * 3 + 1 * 3 + 16 * 2
+    assert [c.stage for c, _ in runs] == ["stage1"] * 18 + ["timelimit"] * 3 + ["stage2"] * 32
+    # Repeat-major inside a stage: every combination once before any repeats.
+    assert [r for _, r in runs[:6]] == [1] * 6
+    assert {r for c, r in runs if c.stage == "stage2"} == {1, 2}
+
+
+def test_stages_get_a_time_limit_queueing_cannot_reach_and_the_org_limit_equals_the_key_limit() -> None:
+    for combo in (*STAGE1, *STAGE2):
+        assert combo.time_limit_s == 900.0
+    assert all(c.per_org == c.per_key for stage in MATRIX.values() for c in stage)
 
 
 # ---- the stub as the engine sees it
@@ -168,43 +186,61 @@ def test_classify(status: int, body: bytes, expected: tuple[str, str]) -> None:
     assert classify(status, body) == expected
 
 
-# ---- judging
+# ---- joining a call's rows
 
 
-def _metrics(**changes: float) -> RunMetrics:
-    base = dict.fromkeys(RunMetrics.__dataclass_fields__, 0.0)
-    return RunMetrics(**{**base, "peak_rss_mb": 200.0, "work_after_504_max_s": math.nan, **changes})
+def _events(rows: list[tuple[str, float, float | None]]) -> list[dict[str, str]]:
+    return [
+        {"request_id": "c1-0", "event": name, "t": str(t), "value": "" if value is None else str(value)}
+        for name, t, value in rows
+    ]
 
 
-LONG = by_name("stage1-long-k8-t40-p10-c20")
-SHORT = by_name("stage1-short-k8-t40-p10-c20")
+def test_call_row_splits_total_into_slot_wait_stub_time_and_what_the_stack_adds() -> None:
+    events = call_events(
+        _events(
+            [
+                ("arrival", 100.0, None),
+                ("auth_start", 100.25, None),
+                ("auth_end", 100.5, None),
+                ("tool_start", 101.0, None),
+                ("reads_end", 101.5, None),
+                ("slot_wait", 104.0, 2.5),
+                ("stub_attempt", 106.0, 1.0),
+                ("retry_wait", 107.0, 1.0),
+                ("stub_attempt", 109.0, 2.0),
+                ("slot_released", 109.0, None),
+                ("ledger_end", 109.5, None),
+            ]
+        )
+    )
+    request = {
+        "request_id": "c1-0",
+        "start": "100.0",
+        "end": "110.0",
+        "http_status": "200",
+        "outcome": "ok",
+        "llm": "ok",
+    }
+    row = call_row(request, events["c1-0"], stub_service=2.75)
+    assert (row.total, row.slot_wait, row.stub_time, row.retry_wait) == (10.0, 2.5, 3.0, 1.0)
+    assert row.stack_added == 4.5  # total - slot wait - stub time, as the plan defines it
+    assert (row.auth_wait, row.to_tool, row.reads, row.ledger) == (0.25, 0.5, 0.5, 0.5)
+    assert row.stub_service == 2.75
 
 
-def test_p95_passes_up_to_the_stub_p95_plus_one_second() -> None:
-    assert judge(LONG, _metrics(p95_s=31.0)).p95_ok
-    assert not judge(LONG, _metrics(p95_s=31.01)).p95_ok
-    assert judge(SHORT, _metrics(p95_s=4.0)).p95_ok
-    assert not judge(SHORT, _metrics(p95_s=4.01)).p95_ok
-
-
-@pytest.mark.parametrize("field", ["http_500", "http_503", "other_errors"])
-def test_any_server_error_fails_the_error_criterion(field: str) -> None:
-    assert not judge(SHORT, _metrics(**{field: 1.0})).errors_ok
-
-
-def test_an_llm_failure_or_a_504_is_not_an_error() -> None:
-    assert judge(SHORT, _metrics(llm_failed=5.0, http_504=1.0, work_after_504_max_s=0.0)).errors_ok
-
-
-def test_rss_passes_up_to_one_gibibyte() -> None:
-    assert judge(SHORT, _metrics(peak_rss_mb=1024.0)).rss_ok
-    assert not judge(SHORT, _metrics(peak_rss_mb=1024.5)).rss_ok
-
-
-def test_drain_is_judged_only_when_there_was_a_504() -> None:
-    assert judge(SHORT, _metrics()).drain_ok
-    assert judge(SHORT, _metrics(http_504=3.0, work_after_504_max_s=10.0)).drain_ok
-    assert not judge(SHORT, _metrics(http_504=3.0, work_after_504_max_s=10.5)).drain_ok
+def test_a_call_that_never_reached_the_tool_is_all_stack_time() -> None:
+    request = {
+        "request_id": "c2-0",
+        "start": "1.0",
+        "end": "6.0",
+        "http_status": "504",
+        "outcome": "http_504",
+        "llm": "",
+    }
+    row = call_row(request, NO_EVENTS, stub_service=0.0)
+    assert (row.slot_wait, row.stub_time, row.stack_added) == (0.0, 0.0, 5.0)
+    assert math.isnan(row.to_tool)
 
 
 def test_work_after_504_runs_to_the_last_work_event() -> None:
@@ -214,8 +250,54 @@ def test_work_after_504_runs_to_the_last_work_event() -> None:
     assert work_after_504({"auth_end": 0.5, "status_504": 5.0}) == 0.0
 
 
+# ---- judging
+
+
+def _metrics(**changes: float) -> RunMetrics:
+    base = dict.fromkeys(RunMetrics.__dataclass_fields__, 0.0)
+    return RunMetrics(**{**base, "peak_rss_mb": 200.0, "work_after_504_max_s": math.nan, **changes})
+
+
+LONG = by_name("stage1-long-k8-t40-p10-c20")
+TIME_LIMIT_RUN = TIME_LIMIT[0]
+
+
+def test_the_stack_may_add_up_to_one_second_at_p95() -> None:
+    assert judge(LONG, _metrics(stack_p95_s=1.0)).stack_ok
+    assert not judge(LONG, _metrics(stack_p95_s=1.01)).stack_ok
+
+
+def test_slot_wait_and_stub_time_are_not_judged() -> None:
+    assert judge(LONG, _metrics(slot_wait_p95_s=300.0, stub_p95_s=60.0, total_p95_s=360.0)).passed
+
+
+@pytest.mark.parametrize("field", ["http_500", "http_503", "other_errors"])
+def test_any_server_error_fails_the_error_criterion(field: str) -> None:
+    assert judge(LONG, _metrics(**{field: 1.0})).errors_ok is False
+
+
+def test_a_504_fails_a_stage_combination_on_its_own_criterion() -> None:
+    verdict = judge(LONG, _metrics(http_504=1.0, work_after_504_max_s=0.0))
+    assert (verdict.errors_ok, verdict.no_504_ok, verdict.passed) == (True, False, False)
+
+
+def test_an_llm_failure_is_an_answer() -> None:
+    assert judge(LONG, _metrics(llm_failed=5.0)).passed
+
+
+def test_rss_passes_up_to_one_gibibyte() -> None:
+    assert judge(LONG, _metrics(peak_rss_mb=1024.0)).rss_ok
+    assert not judge(LONG, _metrics(peak_rss_mb=1024.5)).rss_ok
+
+
+def test_the_time_limit_run_is_judged_on_work_after_its_504s_only() -> None:
+    assert judge(TIME_LIMIT_RUN, _metrics(http_504=30.0, work_after_504_max_s=10.0, stack_p95_s=5.0)).passed
+    late = judge(TIME_LIMIT_RUN, _metrics(http_504=30.0, work_after_504_max_s=10.5))
+    assert (late.back_to_idle_ok, late.stack_ok, late.passed) == (False, None, False)
+
+
 PASS = Verdict(True, True, True, True)
-FAIL = Verdict(False, True, True, True)
+FAIL = Verdict(stack_ok=False, errors_ok=True, no_504_ok=True, rss_ok=True)
 
 
 def test_stage1_needs_every_combination() -> None:
@@ -273,6 +355,19 @@ def test_counted_slots_count_waiters_and_holders(tmp_path: Path) -> None:
     first.join(5)
     second.join(5)
     assert (probes.slots_waiting.value, probes.slots_holding.value) == (0, 0)
+
+
+def test_counted_slots_record_how_long_a_call_waited(tmp_path: Path) -> None:
+    probes = Probes(out_dir=tmp_path, db_url="", pool=NO_POOL)
+    slots = CountedCallSlots(per_org=1, per_key=1, probes=probes)
+    token = CURRENT_CALL.set(BenchCall("c3-0", cast(CallerPrincipal, cast(object, None))))
+    try:
+        with slots.hold("o"):
+            pass
+    finally:
+        CURRENT_CALL.reset(token)
+    names = [(rid, event) for rid, event, _, _ in probes.events.drain()]
+    assert names == [("c3-0", "slot_wait"), ("c3-0", "slot_acquired"), ("c3-0", "slot_released")]
 
 
 def test_counted_slots_release_when_the_call_raises(tmp_path: Path) -> None:

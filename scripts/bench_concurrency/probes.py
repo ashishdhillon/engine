@@ -36,7 +36,7 @@ from dure_mem.infra.postgres.pool import Pool
 SAMPLE_INTERVAL_S = 1.0
 LAG_INTERVAL_S = 0.05
 BENCH_ID_HEADER = "x-bench-id"
-EVENT_COLUMNS = ("request_id", "event", "t")
+EVENT_COLUMNS = ("request_id", "event", "t", "value")
 SAMPLE_COLUMNS = (
     "t",
     "os_threads",
@@ -85,16 +85,17 @@ class Gauge:
 class EventLog:
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._events: list[tuple[str, str, float]] = []
+        self._events: list[tuple[str, str, float, float | None]] = []
 
-    def mark(self, request_id: str, event: str) -> None:
+    def mark(self, request_id: str, event: str, value: float | None = None) -> None:
+        """value: a duration in seconds for the events that carry one (slot_wait, stub_attempt, retry_wait)."""
         if not request_id:
             return
         moment = time.time()
         with self._lock:
-            self._events.append((request_id, event, moment))
+            self._events.append((request_id, event, moment, value))
 
-    def drain(self) -> list[tuple[str, str, float]]:
+    def drain(self) -> list[tuple[str, str, float, float | None]]:
         with self._lock:
             events, self._events = self._events, []
         return events

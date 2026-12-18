@@ -9,7 +9,8 @@ What the bench adds, because main does not have it yet or because only the bench
 - a token store on the pool that reads the token and its principal in one query, like #67's PgTokenStore;
 - a ledger sink that inserts the row in a short write_tx of its own; main has no Postgres ledger sink;
 - the bench_call tool, registered in this app only;
-- instrumentation (probes.py): CallSlots that count their waiters, phase events and the 1 s sampler.
+- instrumentation (probes.py): CallSlots that count and time their waiters, the engine's transport and retry sleep
+  wrapped to time each stub attempt and each 429 wait, phase events and the 1 s sampler.
 
     DURE_DB_URL=postgresql://dure_app:...@127.0.0.1:55469/dure_bench \\
         uv run python -m scripts.bench_concurrency.server --port 18470 --stub-url http://127.0.0.1:18469/v1 \\
@@ -21,7 +22,8 @@ import logging
 import random
 import sys
 import threading
-from collections.abc import Generator, Sequence
+import time
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -49,6 +51,7 @@ from dure_mem.infra.postgres.role_check import verify_db_role
 from dure_mem.infra.postgres.uow import PgStore
 from dure_mem.infra.upstage.llm_client import SolarLlm, hmac_sha256
 from dure_mem.infra.upstage.slots import CallSlots
+from dure_mem.infra.upstage.transport import HttpResponse, Transport, urllib_transport
 from dure_mem.ports.audit import EntryRejection
 from dure_mem.ports.ledger import LedgerRow
 from dure_mem.ports.tokens import TokenRecord
@@ -158,17 +161,46 @@ class CountedCallSlots(CallSlots):
     @override
     @contextmanager
     def hold(self, org_id: str) -> Generator[None]:
-        call = CURRENT_CALL.get()
-        request_id = "" if call is None else call.request_id
+        request_id = _current_request_id()
         with ExitStack() as slots:
+            waited_from = time.perf_counter()
             with self._probes.slots_waiting.counted():
                 slots.enter_context(super().hold(org_id))
+            self._probes.events.mark(request_id, "slot_wait", time.perf_counter() - waited_from)
             self._probes.events.mark(request_id, "slot_acquired")
             try:
                 with self._probes.slots_holding.counted():
                     yield
             finally:
                 self._probes.events.mark(request_id, "slot_released")
+
+
+def _current_request_id() -> str:
+    call = CURRENT_CALL.get()
+    return "" if call is None else call.request_id
+
+
+def timed_transport(probes: Probes) -> Transport:
+    """The engine's urllib transport, timing each attempt from send to answer as the engine sees it."""
+
+    def transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        sent = time.perf_counter()
+        try:
+            return urllib_transport(url, headers, body, timeout)
+        finally:
+            probes.events.mark(_current_request_id(), "stub_attempt", time.perf_counter() - sent)
+
+    return transport
+
+
+def timed_sleep(probes: Probes) -> Callable[[float], None]:
+    """time.sleep, recording each wait after a 429 as the call's retry wait."""
+
+    def sleep(seconds: float) -> None:
+        probes.events.mark(_current_request_id(), "retry_wait", seconds)
+        time.sleep(seconds)
+
+    return sleep
 
 
 class BenchLedgerSink:
@@ -248,7 +280,13 @@ def build_app(pool: Pool, pool_settings: PoolSettings, options: BenchOptions, pr
         max_concurrent_per_org=options.per_org,
         max_concurrent_per_key=options.per_key,
     )
-    llm = SolarLlm(settings, prompt_hmac=hmac_sha256(BENCH_API_KEY.encode()), ledger=BenchLedgerSink(store, probes))
+    llm = SolarLlm(
+        settings,
+        prompt_hmac=hmac_sha256(BENCH_API_KEY.encode()),
+        ledger=BenchLedgerSink(store, probes),
+        transport=timed_transport(probes),
+        sleep=timed_sleep(probes),
+    )
     # Bench instrumentation: the same limits, counted.
     llm._slots = CountedCallSlots(  # pyright: ignore[reportPrivateUsage]
         per_org=options.per_org, per_key=options.per_key, probes=probes

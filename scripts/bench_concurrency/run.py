@@ -1,9 +1,10 @@
 """Runs combinations: for each one, starts the stub and the bench server, runs the load generator through warm-up
 and the measured window, waits until the server's work has drained, stops both and records the run.
 
-A run whose run.json exists is skipped, so an interrupted matrix continues where it stopped.
+A run whose run.json exists is skipped, so an interrupted matrix continues where it stopped. A run during which the
+machine slept is set aside and run again.
 
-    uv run python -m scripts.bench_concurrency.run matrix --bench-dir /tmp/bench --repeats 3
+    caffeinate -dims uv run python -m scripts.bench_concurrency.run matrix --bench-dir /tmp/bench --repeats 3
     uv run python -m scripts.bench_concurrency.run one --bench-dir /tmp/bench --combo stage1-short-k8-t40-p10-c20
 """
 
@@ -22,7 +23,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.bench_concurrency.combos import MATRIX, STAGES, Combination, Stage, by_name
+from scripts.bench_concurrency.combos import MATRIX, ORGS, STAGES, Combination, Stage, by_name
 
 REPO = Path(__file__).resolve().parents[2]
 STUB_PORT = 18469
@@ -32,6 +33,10 @@ DRAIN_TIMEOUT_S = 180.0
 STOP_TIMEOUT_S = 20.0
 POLL_S = 0.5
 CLIENT_TIMEOUT_MARGIN_S = 30.0  # past the server's time limit, so the server's 504 arrives before the client gives up
+# A laptop that sleeps mid-run (a closed lid on battery) stops the monotonic clock but not the wall clock, and every
+# timing in that run is wrong. A run whose two clocks drift apart by more than this is set aside and run again.
+MAX_CLOCK_DRIFT_S = 2.0
+MAX_ATTEMPTS = 3
 
 
 @dataclass(frozen=True)
@@ -96,51 +101,104 @@ def wait_drained(samples: Path) -> float | None:
     return None
 
 
-def run_one(bench_dir: Path, combo: Combination, repeat: int, window: Window, rate_429: float) -> Path:
-    out = run_dir(bench_dir, combo, repeat)
-    if (out / "run.json").exists():
-        return out
-    out.mkdir(parents=True, exist_ok=True)
-    env = {**os.environ, "DURE_DB_URL": (bench_dir / "app_url").read_text(encoding="utf-8").strip()}
+@dataclass(frozen=True)
+class RunSpec:
+    bench_dir: Path
+    combo: Combination
+    repeat: int
+    window: Window
+    rate_429: float
+
+    @property
+    def out(self) -> Path:
+        return run_dir(self.bench_dir, self.combo, self.repeat)
+
+
+@dataclass(frozen=True)
+class Outcome:
+    loadgen_exit: int
+    server_exit: int
+    stub_exit: int
+    drained_at: float | None
+
+
+def run_one(spec: RunSpec) -> Path:
+    """Runs the combination until one attempt has no clock drift, keeping the drifted attempts beside it."""
+    out = spec.out
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        if (out / "run.json").exists():
+            return out
+        drift = _attempt(spec)
+        if drift <= MAX_CLOCK_DRIFT_S:
+            return out
+        name = f"{spec.combo.name} r{spec.repeat}"
+        print(f"{name}: clocks drifted {drift:.0f} s (the machine slept); running it again", flush=True)
+        _ = out.rename(out.with_name(f"{out.name}.slept-{attempt}"))
+    raise RuntimeError(f"{spec.combo.name} r{spec.repeat}: the machine slept in {MAX_ATTEMPTS} attempts")
+
+
+def _attempt(spec: RunSpec) -> float:
+    """One run. Returns how far the wall clock ran ahead of the monotonic clock; run.json is written only when that
+    is within MAX_CLOCK_DRIFT_S."""
+    spec.out.mkdir(parents=True, exist_ok=True)
+    wall_start, mono_start = time.time(), time.monotonic()
+    outcome = _drive(spec)
+    drift = (time.time() - wall_start) - (time.monotonic() - mono_start)
+    if drift <= MAX_CLOCK_DRIFT_S:
+        _write_record(spec, outcome, drift)
+    return drift
+
+
+def _drive(spec: RunSpec) -> Outcome:
+    combo, out = spec.combo, spec.out
+    env = {**os.environ, "DURE_DB_URL": (spec.bench_dir / "app_url").read_text(encoding="utf-8").strip()}
     env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
     with (out / "stub.log").open("wb") as stub_log, (out / "server.log").open("wb") as server_log:
         stub = subprocess.Popen(
-            _module("stub_llm", "--port", STUB_PORT, "--profile", combo.latency, "--rate-429", rate_429,
-                    "--seed", repeat, "--log", out / "stub.csv"),
+            _module("stub_llm", "--port", STUB_PORT, "--profile", combo.latency, "--rate-429", spec.rate_429,
+                    "--seed", spec.repeat, "--log", out / "stub.csv"),
             cwd=REPO, env=env, stdout=stub_log, stderr=subprocess.STDOUT,
         )  # fmt: skip
         server = subprocess.Popen(
             _module("server", "--port", SERVER_PORT, "--stub-url", f"http://127.0.0.1:{STUB_PORT}/v1",
                     "--threads", combo.threads, "--pool", combo.pool, "--per-key", combo.per_key,
-                    "--time-limit", combo.time_limit_s, "--out-dir", out),
+                    "--per-org", combo.per_org, "--time-limit", combo.time_limit_s, "--out-dir", out),
             cwd=REPO, env=env, stdout=server_log, stderr=subprocess.STDOUT,
         )  # fmt: skip
+        loadgen_exit, drained_at = -1, None
         try:
             _wait_healthy(f"http://127.0.0.1:{STUB_PORT}/healthz", stub)
             _wait_healthy(f"http://127.0.0.1:{SERVER_PORT}/healthz", server)
-            loadgen = subprocess.run(
+            loadgen_exit = subprocess.run(
                 _module("loadgen", "--url", f"http://127.0.0.1:{SERVER_PORT}/mcp", "--token-file",
-                        bench_dir / "token", "--clients", combo.clients, "--warmup", window.warmup_s,
-                        "--measure", window.measure_s, "--timeout", combo.time_limit_s + CLIENT_TIMEOUT_MARGIN_S,
+                        spec.bench_dir / "token", "--clients", combo.clients, "--warmup", spec.window.warmup_s,
+                        "--measure", spec.window.measure_s,
+                        "--timeout", combo.time_limit_s + CLIENT_TIMEOUT_MARGIN_S,
                         "--out", out / "requests.csv", "--meta", out / "loadgen.json"),
                 cwd=REPO, env=env, check=False,
-            )  # fmt: skip
+            ).returncode  # fmt: skip
             drained_at = wait_drained(out / "samples.csv")
         finally:
             server_exit = _stop(server)
             stub_exit = _stop(stub)
+    return Outcome(loadgen_exit, server_exit, stub_exit, drained_at)
+
+
+def _write_record(spec: RunSpec, outcome: Outcome, drift: float) -> None:
     record = {
-        "combo": dataclasses.asdict(combo),
-        "name": combo.name,
-        "repeat": repeat,
-        "rate_429": rate_429,
-        "window": dataclasses.asdict(window),
-        "drained_at": drained_at,
-        "exit": {"loadgen": loadgen.returncode, "server": server_exit, "stub": stub_exit},
+        "combo": dataclasses.asdict(spec.combo),
+        "name": spec.combo.name,
+        "orgs": ORGS,
+        "per_org": spec.combo.per_org,
+        "repeat": spec.repeat,
+        "rate_429": spec.rate_429,
+        "window": dataclasses.asdict(spec.window),
+        "clock_drift_s": drift,
+        "drained_at": outcome.drained_at,
+        "exit": {"loadgen": outcome.loadgen_exit, "server": outcome.server_exit, "stub": outcome.stub_exit},
         "machine": machine(),
     }
-    _ = (out / "run.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
-    return out
+    _ = (spec.out / "run.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
 
 
 def machine() -> dict[str, str]:
@@ -148,13 +206,12 @@ def machine() -> dict[str, str]:
 
 
 def plan(stages: Sequence[Stage], repeats: int, stage2_repeats: int) -> list[tuple[Combination, int]]:
-    """Repeat-major, so a drift over the hours spreads over every combination rather than one."""
+    """Stage by stage, in the order given, so each stage's result is complete before the next starts. Within a stage
+    repeat-major, so a drift over the hours spreads over its combinations rather than one."""
     runs: list[tuple[Combination, int]] = []
-    for repeat in range(1, repeats + 1):
-        for stage in stages:
-            if stage == "stage2" and repeat > stage2_repeats:
-                continue
-            runs += [(combo, repeat) for combo in MATRIX[stage]]
+    for stage in stages:
+        stage_repeats = stage2_repeats if stage == "stage2" else repeats
+        runs += [(combo, repeat) for repeat in range(1, stage_repeats + 1) for combo in MATRIX[stage]]
     return runs
 
 
@@ -164,7 +221,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--bench-dir", type=Path, required=True, help="holds app_url, token and runs/")
     parser.add_argument("--combo", help="one: the combination's name")
     parser.add_argument("--repeat", type=int, default=1, help="one: the repeat number")
-    parser.add_argument("--stages", default=",".join(STAGES), help="matrix: comma-separated stages")
+    parser.add_argument(
+        "--stages", default="stage1,timelimit,stage2", help="matrix: comma-separated stages, run in this order"
+    )
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--stage2-repeats", type=int, help="matrix: repeats for stage 2; default: --repeats")
     parser.add_argument("--warmup", type=float, default=Window.warmup_s)
@@ -173,14 +232,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     window = Window(args.warmup, args.measure)
     if args.command == "one":
-        print(run_one(args.bench_dir, by_name(args.combo), args.repeat, window, args.rate_429))
+        print(run_one(RunSpec(args.bench_dir, by_name(args.combo), args.repeat, window, args.rate_429)))
         return 0
     wanted: list[str] = args.stages.split(",")
-    stages: list[Stage] = [s for s in STAGES if s in wanted]
+    stages: list[Stage] = [s for name in wanted for s in STAGES if s == name]
     runs = plan(stages, args.repeats, args.stage2_repeats or args.repeats)
     for index, (combo, repeat) in enumerate(runs, 1):
         started = time.monotonic()
-        out = run_one(args.bench_dir, combo, repeat, window, args.rate_429)
+        out = run_one(RunSpec(args.bench_dir, combo, repeat, window, args.rate_429))
         print(f"[{index}/{len(runs)}] {combo.name} r{repeat}: {time.monotonic() - started:.0f} s -> {out}", flush=True)
     return 0
 

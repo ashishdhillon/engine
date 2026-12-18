@@ -1,5 +1,10 @@
-"""Reads the runs, reports each combination as the median of its repeats, judges it against the pass criteria fixed
-in issue #69, and applies the decision rule to the stages.
+"""Reads the runs, joins each call's rows from the load generator, the server and the stub by request id, reports
+each combination as the median of its repeats, judges it against the pass criteria for its stage, and applies the
+decision rule of issue #69 to the stages.
+
+Each call's latency is split into the time it waited for a CallSlots slot, the time in the stub call (from send to
+answer, as the engine sees it, summed over its attempts), and the rest: the time the stack adds. Slot wait is the
+intended back-pressure, the same for sync and async, so it is reported but not judged.
 
     uv run python -m scripts.bench_concurrency.report --bench-dir /tmp/bench > results.md
 """
@@ -10,44 +15,65 @@ import json
 import math
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, fields
+from dataclasses import astuple, dataclass, fields
 from pathlib import Path
 
 from scripts.bench_concurrency.combos import MATRIX, Combination, Stage
-from scripts.bench_concurrency.latency import PROFILES
 from scripts.bench_concurrency.stats import median, percentile
 
-# The pass criteria, as fixed in the issue before any run.
-P95_MARGIN_S = 1.0
+# The pass criteria. Stages 1 and 2:
+STACK_P95_LIMIT_S = 1.0
 RSS_LIMIT_BYTES = 1024**3
-DRAIN_LIMIT_S = 10.0
+# The time-limit run:
+BACK_TO_IDLE_LIMIT_S = 10.0
 
+# Events whose value is a duration, summed per call.
+DURATION_EVENTS = ("slot_wait", "stub_attempt", "retry_wait")
+# The events of work a call holds a thread, a slot or a connection for.
 WORK_EVENTS = ("auth_end", "reads_end", "slot_released", "tool_end", "ledger_end")
-# (name, from event, to event): where a call's time went.
-PHASES = (
-    ("auth_wait", "arrival", "auth_start"),
-    ("to_tool", "auth_end", "tool_start"),
-    ("reads", "tool_start", "reads_end"),
-    ("slot_wait", "reads_end", "slot_acquired"),
-    ("llm", "slot_acquired", "slot_released"),
-    ("ledger", "slot_released", "ledger_end"),
-)
+
+
+@dataclass(frozen=True)
+class CallRow:
+    """One call, joined across the three logs. Durations in seconds; a phase the call never reached is NaN."""
+
+    request_id: str
+    start: float
+    total: float
+    http_status: int
+    outcome: str
+    llm: str
+    slot_wait: float
+    stub_time: float  # engine side, summed over attempts
+    retry_wait: float  # waits after 429s; 0 when the stub sends none
+    stack_added: float  # total - slot_wait - stub_time
+    stub_service: float  # stub side, summed over attempts
+    auth_wait: float  # arrival to the token check starting in its worker thread
+    to_tool: float  # token check end to the tool starting in its worker thread
+    reads: float
+    ledger: float  # slot release to ledger row committed
 
 
 @dataclass(frozen=True)
 class RunMetrics:
     calls: float
     throughput: float
-    p50_s: float
-    p95_s: float
-    p99_s: float
+    total_p50_s: float
+    total_p95_s: float
+    total_p99_s: float
+    stack_p50_s: float
+    stack_p95_s: float
+    stack_p99_s: float
+    slot_wait_p50_s: float
+    slot_wait_p95_s: float
+    stub_p50_s: float
+    stub_p95_s: float
     ok: float
     llm_failed: float
     http_500: float
     http_503: float
     http_504: float
     other_errors: float
-    stub_p95_s: float
     peak_threads: float
     peak_rss_mb: float
     pool_waiting_p95: float
@@ -56,10 +82,10 @@ class RunMetrics:
     loop_lag_p95_ms: float
     pg_connections_max: float
     auth_wait_p50_s: float
+    auth_wait_p95_s: float
     to_tool_p50_s: float
+    to_tool_p95_s: float
     reads_p50_s: float
-    slot_wait_p50_s: float
-    llm_p50_s: float
     ledger_p50_s: float
     work_after_504_max_s: float
     work_after_504_p95_s: float
@@ -70,14 +96,17 @@ class RunMetrics:
 
 @dataclass(frozen=True)
 class Verdict:
-    p95_ok: bool
-    errors_ok: bool
-    rss_ok: bool
-    drain_ok: bool
+    """Each criterion: True (pass), False (fail) or None (not judged in this stage)."""
+
+    stack_ok: bool | None = None
+    errors_ok: bool | None = None
+    no_504_ok: bool | None = None
+    rss_ok: bool | None = None
+    back_to_idle_ok: bool | None = None
 
     @property
     def passed(self) -> bool:
-        return self.p95_ok and self.errors_ok and self.rss_ok and self.drain_ok
+        return all(v is not False for v in astuple(self))
 
 
 def _read_csv(path: Path) -> list[dict[str, str]]:
@@ -91,16 +120,56 @@ def _in(t: float, start: float, end: float) -> bool:
     return start <= t < end
 
 
-def phase_times(events: Iterable[Mapping[str, str]]) -> dict[str, dict[str, float]]:
-    """Each request's events by name; a repeated event keeps its last time."""
-    by_request: dict[str, dict[str, float]] = defaultdict(dict)
+@dataclass
+class CallEvents:
+    times: dict[str, float]  # each event's last time
+    durations: dict[str, float]  # summed values of the duration events
+
+
+NO_EVENTS = CallEvents({}, {})
+
+
+def call_events(events: Iterable[Mapping[str, str]]) -> dict[str, CallEvents]:
+    by_request: dict[str, CallEvents] = {}
     for event in events:
-        by_request[event["request_id"]][event["event"]] = float(event["t"])
+        call = by_request.setdefault(event["request_id"], CallEvents({}, defaultdict(float)))
+        name = event["event"]
+        call.times[name] = float(event["t"])
+        if name in DURATION_EVENTS and event.get("value"):
+            call.durations[name] += float(event["value"])
     return by_request
 
 
+def _span(times: Mapping[str, float], start: str, end: str) -> float:
+    return times[end] - times[start] if start in times and end in times else math.nan
+
+
+def call_row(request: Mapping[str, str], events: CallEvents, stub_service: float) -> CallRow:
+    start, end = float(request["start"]), float(request["end"])
+    total = end - start
+    slot_wait = events.durations.get("slot_wait", 0.0)
+    stub_time = events.durations.get("stub_attempt", 0.0)
+    return CallRow(
+        request_id=request["request_id"],
+        start=start,
+        total=total,
+        http_status=int(request["http_status"]),
+        outcome=request["outcome"],
+        llm=request["llm"],
+        slot_wait=slot_wait,
+        stub_time=stub_time,
+        retry_wait=events.durations.get("retry_wait", 0.0),
+        stack_added=total - slot_wait - stub_time,
+        stub_service=stub_service,
+        auth_wait=_span(events.times, "arrival", "auth_start"),
+        to_tool=_span(events.times, "auth_end", "tool_start"),
+        reads=_span(events.times, "tool_start", "reads_end"),
+        ledger=_span(events.times, "slot_released", "ledger_end"),
+    )
+
+
 def work_after_504(times: Mapping[str, float]) -> float | None:
-    """How long a request's work went on after its 504; None when it got no 504."""
+    """How long a call's work went on after its 504; None when it got no 504."""
     answered = times.get("status_504")
     if answered is None:
         return None
@@ -108,66 +177,123 @@ def work_after_504(times: Mapping[str, float]) -> float | None:
     return max(0.0, last - answered)
 
 
-def _phase_p50(start: str, end: str, measured: Iterable[Mapping[str, float]]) -> float:
-    return median([t[end] - t[start] for t in measured if start in t and end in t])
+@dataclass(frozen=True)
+class RunData:
+    rows: list[CallRow]
+    events: dict[str, CallEvents]
+    stub: list[dict[str, str]]
+    samples: list[dict[str, str]]  # inside the measured window
+    all_samples: list[dict[str, str]]
+    lags_ms: list[float]
+    window: tuple[float, float]
+    drain_after_load_s: float
 
 
-def run_metrics(run: Path) -> RunMetrics:
+def load_run(run: Path) -> RunData:
     meta = json.loads((run / "loadgen.json").read_text(encoding="utf-8"))
     record = json.loads((run / "run.json").read_text(encoding="utf-8"))
     start, end = float(meta["warm_end"]), float(meta["measure_end"])
     requests = [r for r in _read_csv(run / "requests.csv") if _in(float(r["start"]), start, end)]
-    latencies = [float(r["end"]) - float(r["start"]) for r in requests]
-    outcomes = [r["outcome"] for r in requests]
-    samples = _read_csv(run / "samples.csv")
-    window = [s for s in samples if _in(float(s["t"]), start, end)]
-    lags = [float(r["lag_ms"]) for r in _read_csv(run / "loop_lag.csv") if _in(float(r["t"]), start, end)]
+    events = call_events(_read_csv(run / "events.csv"))
     stub = _read_csv(run / "stub.csv")
-    stub_answers = [float(s["end"]) - float(s["start"]) for s in stub if s["status"] == "200"]
-    stub_answers_in = [
-        float(s["end"]) - float(s["start"]) for s in stub if s["status"] == "200" and _in(float(s["start"]), start, end)
-    ]
-    times = phase_times(_read_csv(run / "events.csv"))
-    measured_ids = {r["request_id"] for r in requests}
-    measured_times = [times[i] for i in measured_ids if i in times]
-    after = [a for i in measured_ids if (a := work_after_504(times.get(i, {}))) is not None]
-    answered_504 = {i: times[i]["status_504"] for i in measured_ids if "status_504" in times.get(i, {})}
-    stub_after = sum(
-        1 for s in stub if s["request_id"] in answered_504 and float(s["end"]) > answered_504[s["request_id"]]
-    )
-    ledger_after = sum(1 for i, t504 in answered_504.items() if times[i].get("ledger_end", 0.0) > t504)
+    service: dict[str, float] = defaultdict(float)
+    for s in stub:
+        service[s["request_id"]] += float(s["end"]) - float(s["start"])
+    rows = [call_row(r, events.get(r["request_id"], NO_EVENTS), service.get(r["request_id"], 0.0)) for r in requests]
+    all_samples = _read_csv(run / "samples.csv")
     drained_at = record["drained_at"]
+    return RunData(
+        rows=rows,
+        events=events,
+        stub=stub,
+        samples=[s for s in all_samples if _in(float(s["t"]), start, end)],
+        all_samples=all_samples,
+        lags_ms=[float(r["lag_ms"]) for r in _read_csv(run / "loop_lag.csv") if _in(float(r["t"]), start, end)],
+        window=(start, end),
+        drain_after_load_s=math.nan if drained_at is None else drained_at - float(meta["finished"]),
+    )
+
+
+def write_call_rows(rows: Sequence[CallRow], path: Path) -> None:
+    with path.open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file)
+        writer.writerow(f.name for f in fields(CallRow))
+        writer.writerows(astuple(r) for r in rows)
+
+
+def _p(values: Iterable[float], q: float) -> float:
+    return percentile([v for v in values if not math.isnan(v)], q)
+
+
+@dataclass(frozen=True)
+class After504:
+    work_max_s: float
+    work_p95_s: float
+    stub_after: int
+    ledger_after: int
+
+
+def after_504(data: RunData) -> After504:
+    answered: dict[str, float] = {}
+    for row in data.rows:
+        t504 = data.events.get(row.request_id, NO_EVENTS).times.get("status_504")
+        if t504 is not None:
+            answered[row.request_id] = t504
+    after = [a for i in answered if (a := work_after_504(data.events[i].times)) is not None]
+    stub_after = sum(
+        1 for s in data.stub if s["request_id"] in answered and float(s["end"]) > answered[s["request_id"]]
+    )
+    ledger_after = sum(1 for i, t504 in answered.items() if data.events[i].times.get("ledger_end", 0.0) > t504)
+    return After504(max(after, default=math.nan), _p(after, 95), stub_after, ledger_after)
+
+
+def run_metrics(data: RunData) -> RunMetrics:
+    rows = data.rows
+    outcomes = [r.outcome for r in rows]
     known = {"ok", "http_500", "http_503", "http_504"}
+    tail = after_504(data)
 
-    def column(name: str) -> list[float]:
-        return [float(s[name]) for s in window]
+    def column(name: str, samples: Sequence[Mapping[str, str]] = data.samples) -> list[float]:
+        return [float(s[name]) for s in samples]
 
+    reached_slot = [r for r in rows if r.stub_time > 0 or r.slot_wait > 0]
     return RunMetrics(
-        calls=len(requests),
-        throughput=len(requests) / (end - start),
-        p50_s=percentile(latencies, 50),
-        p95_s=percentile(latencies, 95),
-        p99_s=percentile(latencies, 99),
+        calls=len(rows),
+        throughput=len(rows) / (data.window[1] - data.window[0]),
+        total_p50_s=_p((r.total for r in rows), 50),
+        total_p95_s=_p((r.total for r in rows), 95),
+        total_p99_s=_p((r.total for r in rows), 99),
+        stack_p50_s=_p((r.stack_added for r in rows), 50),
+        stack_p95_s=_p((r.stack_added for r in rows), 95),
+        stack_p99_s=_p((r.stack_added for r in rows), 99),
+        slot_wait_p50_s=_p((r.slot_wait for r in reached_slot), 50),
+        slot_wait_p95_s=_p((r.slot_wait for r in reached_slot), 95),
+        stub_p50_s=_p((r.stub_time for r in reached_slot), 50),
+        stub_p95_s=_p((r.stub_time for r in reached_slot), 95),
         ok=outcomes.count("ok"),
-        llm_failed=sum(1 for r in requests if r["outcome"] == "ok" and r["llm"] != "ok"),
+        llm_failed=sum(1 for r in rows if r.outcome == "ok" and r.llm != "ok"),
         http_500=outcomes.count("http_500"),
         http_503=outcomes.count("http_503"),
         http_504=outcomes.count("http_504"),
         other_errors=sum(1 for o in outcomes if o not in known),
-        stub_p95_s=percentile(stub_answers_in or stub_answers, 95),
-        peak_threads=max((float(s["os_threads"]) for s in samples), default=math.nan),
-        peak_rss_mb=max((float(s["max_rss_bytes"]) for s in samples), default=math.nan) / 1024**2,
-        pool_waiting_p95=percentile(column("pool_waiting"), 95),
-        slots_waiting_p95=percentile(column("slots_waiting"), 95),
-        threads_waiting_p95=percentile(column("limiter_waiting"), 95),
-        loop_lag_p95_ms=percentile(lags, 95),
+        peak_threads=max(column("os_threads", data.all_samples), default=math.nan),
+        peak_rss_mb=max(column("max_rss_bytes", data.all_samples), default=math.nan) / 1024**2,
+        pool_waiting_p95=_p(column("pool_waiting"), 95),
+        slots_waiting_p95=_p(column("slots_waiting"), 95),
+        threads_waiting_p95=_p(column("limiter_waiting"), 95),
+        loop_lag_p95_ms=_p(data.lags_ms, 95),
         pg_connections_max=max(column("pg_total"), default=math.nan),
-        **{f"{name}_p50_s": _phase_p50(a, b, measured_times) for name, a, b in PHASES},
-        work_after_504_max_s=max(after, default=math.nan),
-        work_after_504_p95_s=percentile(after, 95),
-        stub_after_504=stub_after,
-        ledger_after_504=ledger_after,
-        drain_after_load_s=math.nan if drained_at is None else drained_at - float(meta["finished"]),
+        auth_wait_p50_s=_p((r.auth_wait for r in rows), 50),
+        auth_wait_p95_s=_p((r.auth_wait for r in rows), 95),
+        to_tool_p50_s=_p((r.to_tool for r in rows), 50),
+        to_tool_p95_s=_p((r.to_tool for r in rows), 95),
+        reads_p50_s=_p((r.reads for r in rows), 50),
+        ledger_p50_s=_p((r.ledger for r in rows), 50),
+        work_after_504_max_s=tail.work_max_s,
+        work_after_504_p95_s=tail.work_p95_s,
+        stub_after_504=tail.stub_after,
+        ledger_after_504=tail.ledger_after,
+        drain_after_load_s=data.drain_after_load_s,
     )
 
 
@@ -176,13 +302,16 @@ def median_metrics(runs: Sequence[RunMetrics]) -> RunMetrics:
 
 
 def judge(combo: Combination, m: RunMetrics) -> Verdict:
-    """The criteria from the issue. A 504 is judged by the drain criterion, and an LLM failure is an answer
-    (queued for judging), not an error; every other failed answer counts with the 500s and 503s."""
+    """Stages 1 and 2: the time the stack adds, errors, 504s and memory. Every failed answer other than a 504
+    counts with the 500s and 503s; an LLM failure is an answer (queued for judging), not an error. The time-limit
+    run: every call's work ends within 10 s of its 504."""
+    if combo.stage == "timelimit":
+        return Verdict(back_to_idle_ok=m.http_504 == 0 or m.work_after_504_max_s <= BACK_TO_IDLE_LIMIT_S)
     return Verdict(
-        p95_ok=m.p95_s <= PROFILES[combo.latency].p95_s + P95_MARGIN_S,
+        stack_ok=m.stack_p95_s <= STACK_P95_LIMIT_S,
         errors_ok=m.http_500 == 0 and m.http_503 == 0 and m.other_errors == 0,
+        no_504_ok=m.http_504 == 0,
         rss_ok=m.peak_rss_mb * 1024**2 <= RSS_LIMIT_BYTES,
-        drain_ok=m.http_504 == 0 or (m.work_after_504_max_s <= DRAIN_LIMIT_S),
     )
 
 
@@ -213,12 +342,15 @@ def decision(stage1: bool | None, stage2: bool | None) -> str:
 
 
 def load(bench_dir: Path) -> dict[Combination, list[RunMetrics]]:
-    found: dict[Combination, list[RunMetrics]] = defaultdict(list)
+    """Every completed run's metrics; also writes each run's joined per-call rows to its calls.csv."""
+    found: dict[Combination, list[RunMetrics]] = {}
     for combos in MATRIX.values():
         for combo in combos:
-            for run in sorted((bench_dir / "runs" / combo.name).glob("r[0-9]*")):
-                if (run / "run.json").exists():
-                    found[combo].append(run_metrics(run))
+            runs = [r for r in sorted((bench_dir / "runs" / combo.name).glob("r[0-9]")) if (r / "run.json").exists()]
+            for run in runs:
+                data = load_run(run)
+                write_call_rows(data.rows, run / "calls.csv")
+                found.setdefault(combo, []).append(run_metrics(data))
     return found
 
 
@@ -226,88 +358,74 @@ def _fmt(value: float, digits: int = 1) -> str:
     return "-" if math.isnan(value) else f"{value:.{digits}f}"
 
 
-def _mark(ok: bool) -> str:
-    return "pass" if ok else "FAIL"
+def _mark(ok: bool | None) -> str:
+    return "n/a" if ok is None else ("pass" if ok else "FAIL")
 
 
-def render(found: Mapping[Combination, list[RunMetrics]], repeats_note: str = "") -> str:
-    lines: list[str] = []
-    verdicts: dict[Combination, Verdict] = {}
-    medians: dict[Combination, RunMetrics] = {}
-    for combo, runs in found.items():
-        medians[combo] = median_metrics(runs)
-        verdicts[combo] = judge(combo, medians[combo])
-    lines += [
-        "## Results (median of repeats)",
-        "",
-        (
-            "| combination | n | p50 s | p95 s | p99 s | calls/s | ok | LLM failed | 500 | 503 | 504 | other "
-            "| stub p95 s | peak threads | peak RSS MB | pool wait p95 | slot wait p95 | thread wait p95 "
-            "| loop lag p95 ms | pg conns max |"
-        ),
-        "|---|" + "---|" * 19,
-    ]
-    for combo, m in medians.items():
-        lines.append(
-            f"| {combo.name} | {len(found[combo])} | {_fmt(m.p50_s)} | {_fmt(m.p95_s)} | {_fmt(m.p99_s)} "
-            f"| {_fmt(m.throughput, 2)} | {_fmt(m.ok, 0)} | {_fmt(m.llm_failed, 0)} | {_fmt(m.http_500, 0)} "
-            f"| {_fmt(m.http_503, 0)} | {_fmt(m.http_504, 0)} | {_fmt(m.other_errors, 0)} | {_fmt(m.stub_p95_s)} "
-            f"| {_fmt(m.peak_threads, 0)} | {_fmt(m.peak_rss_mb, 0)} | {_fmt(m.pool_waiting_p95, 0)} "
-            f"| {_fmt(m.slots_waiting_p95, 0)} | {_fmt(m.threads_waiting_p95, 0)} | {_fmt(m.loop_lag_p95_ms)} "
-            f"| {_fmt(m.pg_connections_max, 0)} |"
-        )
-    lines += [
-        "",
-        "## Where a call's time went (median per call, seconds)",
-        "",
-        "| combination | auth wait | auth end to tool start | 3 reads | slot wait | LLM (incl. retries) | ledger |",
-        "|---|---|---|---|---|---|---|",
-    ]
-    lines += [
-        f"| {c.name} | {_fmt(m.auth_wait_p50_s, 3)} | {_fmt(m.to_tool_p50_s, 3)} | {_fmt(m.reads_p50_s, 3)} "
-        f"| {_fmt(m.slot_wait_p50_s, 2)} | {_fmt(m.llm_p50_s, 2)} | {_fmt(m.ledger_p50_s, 3)} |"
-        for c, m in medians.items()
-    ]
-    lines += [
-        "",
-        "## After a 504",
-        "",
-        (
-            "| combination | 504s | work after 504 max s | p95 s | stub calls ending after their 504 "
-            "| ledger rows after their 504 | drain after load stopped s |"
-        ),
-        "|---|---|---|---|---|---|---|",
-    ]
-    lines += [
-        f"| {c.name} | {_fmt(m.http_504, 0)} | {_fmt(m.work_after_504_max_s)} | {_fmt(m.work_after_504_p95_s)} "
-        f"| {_fmt(m.stub_after_504, 0)} | {_fmt(m.ledger_after_504, 0)} | {_fmt(m.drain_after_load_s)} |"
-        for c, m in medians.items()
-        if m.http_504 > 0
-    ]
-    lines += [
-        "",
-        "## Pass criteria",
-        "",
-        "| combination | p95 <= stub p95 + 1 s | no 500/503/other | RSS <= 1 GB | back to idle <= 10 s after 504 | result |",
-        "|---|---|---|---|---|---|",
-    ]
-    lines += [
-        f"| {c.name} | {_mark(v.p95_ok)} | {_mark(v.errors_ok)} | {_mark(v.rss_ok)} | {_mark(v.drain_ok)} "
-        f"| **{_mark(v.passed)}** |"
-        for c, v in verdicts.items()
-    ]
-    stage1 = stage_passes("stage1", verdicts)
-    stage2 = stage_passes("stage2", verdicts)
+def _table(header: Sequence[str], rows: Iterable[Sequence[str]]) -> list[str]:
+    return ["| " + " | ".join(header) + " |", "|" + "---|" * len(header), *("| " + " | ".join(r) + " |" for r in rows)]
+
+
+def render(found: Mapping[Combination, list[RunMetrics]], note: str = "") -> str:
+    medians = {combo: median_metrics(runs) for combo, runs in found.items()}
+    verdicts = {combo: judge(combo, m) for combo, m in medians.items()}
+    lines = ["## Latency split (median of repeats, seconds)", ""]
+    lines += _table(
+        ["combination", "runs", "calls/s", "total p50", "p95", "p99", "stack adds p50", "p95", "p99",
+         "slot wait p50", "p95", "stub p50", "p95"],
+        ([c.name, str(len(found[c])), _fmt(m.throughput, 2), _fmt(m.total_p50_s), _fmt(m.total_p95_s),
+          _fmt(m.total_p99_s), _fmt(m.stack_p50_s, 3), _fmt(m.stack_p95_s, 3), _fmt(m.stack_p99_s, 3),
+          _fmt(m.slot_wait_p50_s), _fmt(m.slot_wait_p95_s), _fmt(m.stub_p50_s), _fmt(m.stub_p95_s)]
+         for c, m in medians.items()),
+    )  # fmt: skip
+    lines += ["", "## Answers and resources (median of repeats)", ""]
+    lines += _table(
+        ["combination", "calls", "ok", "LLM failed", "500", "503", "504", "other", "peak threads", "peak RSS MB",
+         "pool waiters p95", "slot waiters p95", "thread waiters p95", "loop lag p95 ms", "pg conns max"],
+        ([c.name, _fmt(m.calls, 0), _fmt(m.ok, 0), _fmt(m.llm_failed, 0), _fmt(m.http_500, 0), _fmt(m.http_503, 0),
+          _fmt(m.http_504, 0), _fmt(m.other_errors, 0), _fmt(m.peak_threads, 0), _fmt(m.peak_rss_mb, 0),
+          _fmt(m.pool_waiting_p95, 0), _fmt(m.slots_waiting_p95, 0), _fmt(m.threads_waiting_p95, 0),
+          _fmt(m.loop_lag_p95_ms), _fmt(m.pg_connections_max, 0)]
+         for c, m in medians.items()),
+    )  # fmt: skip
+    lines += ["", "## Where the stack's time went (median of repeats, seconds)", ""]
+    lines += _table(
+        ["combination", "token check waits for a thread p50", "p95", "token check end to tool start p50", "p95",
+         "3 reads p50", "ledger write p50"],
+        ([c.name, _fmt(m.auth_wait_p50_s, 3), _fmt(m.auth_wait_p95_s, 3), _fmt(m.to_tool_p50_s, 3),
+          _fmt(m.to_tool_p95_s, 3), _fmt(m.reads_p50_s, 3), _fmt(m.ledger_p50_s, 3)]
+         for c, m in medians.items()),
+    )  # fmt: skip
+    tails = [(c, m) for c, m in medians.items() if m.http_504 > 0]
+    if tails:
+        lines += ["", "## After a 504 (median of repeats)", ""]
+        lines += _table(
+            ["combination", "504s", "work after its 504 max s", "p95 s", "stub calls ending after their 504",
+             "ledger rows committed after their 504", "drain after the load stopped s"],
+            ([c.name, _fmt(m.http_504, 0), _fmt(m.work_after_504_max_s), _fmt(m.work_after_504_p95_s),
+              _fmt(m.stub_after_504, 0), _fmt(m.ledger_after_504, 0), _fmt(m.drain_after_load_s)]
+             for c, m in tails),
+        )  # fmt: skip
+    lines += ["", "## Pass criteria", ""]
+    lines += _table(
+        ["combination", "stack adds p95 <= 1 s", "no 500/503/other", "no 504", "RSS <= 1 GB",
+         "work ends <= 10 s after its 504", "result"],
+        ([c.name, _mark(v.stack_ok), _mark(v.errors_ok), _mark(v.no_504_ok), _mark(v.rss_ok),
+          _mark(v.back_to_idle_ok), f"**{_mark(v.passed)}**"]
+         for c, v in verdicts.items()),
+    )  # fmt: skip
+    stage1, stage2 = stage_passes("stage1", verdicts), stage_passes("stage2", verdicts)
     lines += [
         "",
         "## Decision",
         "",
         f"- stage 1: {_stage_text(stage1)}",
         f"- stage 2: {_stage_text(stage2)}",
+        f"- time-limit run: {_stage_text(stage_passes('timelimit', verdicts))}",
         f"- decision rule: {decision(stage1, stage2)}",
     ]
-    if repeats_note:
-        lines.append(f"- {repeats_note}")
+    if note:
+        lines.append(f"- {note}")
     return "\n".join(lines) + "\n"
 
 
@@ -321,7 +439,7 @@ def write_runs_csv(found: Mapping[Combination, list[RunMetrics]], path: Path) ->
         writer.writerow(["combination", "run", *(f.name for f in fields(RunMetrics))])
         for combo, runs in found.items():
             for index, m in enumerate(runs, 1):
-                writer.writerow([combo.name, index, *(getattr(m, f.name) for f in fields(RunMetrics))])
+                writer.writerow([combo.name, index, *astuple(m)])
 
 
 def main(argv: Sequence[str] | None = None) -> int:
