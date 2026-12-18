@@ -26,7 +26,8 @@ from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage import pricing, transport
 from dure_mem.infra.upstage.fake import FakeLlm
-from dure_mem.infra.upstage.llm_client import ModelIdWarnings, SolarLlm, hmac_sha256
+from dure_mem.infra.upstage.llm_client import SolarLlm, hmac_sha256
+from dure_mem.infra.upstage.model_ids import ModelIdWarnings
 from dure_mem.infra.upstage.pricing import PriceBand
 from dure_mem.infra.upstage.transport import HttpResponse, Transport, urllib_transport
 from dure_mem.ports.ledger import LedgerRow

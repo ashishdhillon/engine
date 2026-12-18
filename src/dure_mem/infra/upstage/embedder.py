@@ -25,7 +25,7 @@ from dure_mem.config import EmbedSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage.ledger_write import PendingRow, ledger_after
-from dure_mem.infra.upstage.llm_client import ModelIdWarnings
+from dure_mem.infra.upstage.model_ids import ModelIdWarnings
 from dure_mem.infra.upstage.pricing import (
     EMBED_PRICES,
     BudgetGuard,

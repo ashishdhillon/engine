@@ -15,7 +15,6 @@ from __future__ import annotations
 import hmac
 import json
 import logging
-import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -26,6 +25,7 @@ from dure_mem.domain.models import ScopeRef
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage.answers import content_object, extract_result, judge_result
 from dure_mem.infra.upstage.ledger_write import PendingRow, ledger_after
+from dure_mem.infra.upstage.model_ids import ModelIdWarnings
 from dure_mem.infra.upstage.pricing import (
     BudgetGuard,
     PriceBand,
@@ -89,25 +89,6 @@ class _Request:
     @property
     def reservation_usd(self) -> float:
         return cost_usd(self.band, self.reservation)
-
-
-class ModelIdWarnings:
-    """Logs once per model id when an answer comes from a model other than the pinned one."""
-
-    def __init__(self, pinned: str, client: str = "LLM") -> None:
-        self._pinned = pinned
-        self._client = client
-        self._lock = threading.Lock()
-        self._seen: set[str] = set()
-
-    def note(self, model_id: str) -> None:
-        if model_id == self._pinned:
-            return
-        with self._lock:
-            first = model_id not in self._seen
-            self._seen.add(model_id)
-        if first:
-            log.warning("%s answered with model %s, not the pinned %s", self._client, model_id, self._pinned)
 
 
 class SolarLlm:
