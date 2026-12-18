@@ -219,14 +219,19 @@ def test_loop_hooks_count_thread_hand_offs_and_slow_callbacks() -> None:
         hooks = LoopHooks()
         hooks.install()
 
+        slow = []
+
         async def main():
             await anyio.to_thread.run_sync(lambda: None)
             await asyncio.get_running_loop().run_in_executor(None, lambda: None)
-            time.sleep(0.06)  # blocks the loop for one callback
             await asyncio.sleep(0)
+            before = hooks.slow_callbacks  # a busy machine may make other callbacks slow; count only this one
+            time.sleep(0.06)  # blocks the loop for the rest of this callback
+            await asyncio.sleep(0)
+            slow.append(hooks.slow_callbacks - before)
 
         asyncio.run(main())
-        print(json.dumps([hooks.to_thread_calls, hooks.executor_calls, hooks.slow_callbacks]))
+        print(json.dumps([hooks.to_thread_calls, hooks.executor_calls, slow[0]]))
         """
     )
     repo = Path(__file__).resolve().parents[1]
