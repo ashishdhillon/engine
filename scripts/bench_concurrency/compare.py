@@ -246,8 +246,8 @@ def verdict_lines(med: Medians) -> list[str]:
         ),
         f"- sync, stage 2 (raised where needed): {stage_text(stage2)}",
         (
-            f"- async, stage 1: {stage_text(async1)}; stage 2: {stage_text(async2)}; "
-            f"the rule applied to async: {decision(async1, async2)}"
+            f"- async, stage 1 at {ASYNC_STAGE1[0].threads} threads: {stage_text(async1)}; "
+            f"stage 2: {stage_text(async2)}"
         ),
         (
             f"- time-limit run: sync@40 {stage_text(stage_passes('timelimit', v))}, "
