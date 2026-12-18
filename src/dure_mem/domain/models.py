@@ -5,8 +5,6 @@ build an invalid principal, scope or capability. Ids follow the NameRules of dom
 rules the operator commands apply, and other fields must be one of their Literal's values.
 """
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType

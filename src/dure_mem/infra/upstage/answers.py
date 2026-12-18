@@ -1,7 +1,5 @@
 """Turns the JSON a Solar prompt answers with into the port's values, failing on anything outside its schema."""
 
-from __future__ import annotations
-
 import json
 from collections.abc import Mapping
 from typing import cast

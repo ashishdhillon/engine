@@ -1,8 +1,6 @@
 """Token kinds, scopes and the caps that decide which scopes a token may carry: the intersection of the
 cap for the token's kind and the cap for its principal's role."""
 
-from __future__ import annotations
-
 import hashlib
 import secrets
 from collections.abc import Iterable, Mapping

@@ -1,8 +1,6 @@
 """Repositories. Every query applies the caller's scope filter and takes the request's pinned release id,
 both as bind parameters."""
 
-from __future__ import annotations
-
 from psycopg import sql
 
 from dure_mem.domain.models import KnowledgeRevision, ScopeRef

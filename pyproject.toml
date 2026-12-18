@@ -46,11 +46,16 @@ line-length = 120
 
 [tool.ruff.lint]
 # Added to the defaults (E4, E7, E9, F).
-extend-select = ["B", "SIM", "UP", "PL", "C90", "RUF", "PERF", "PIE", "RET"]
+extend-select = ["B", "SIM", "UP", "PL", "C90", "RUF", "PERF", "PIE", "RET", "TID251"]
 
 [tool.ruff.lint.per-file-ignores]
 # Tests write their expected values as literals, which is what PLR2004 reports.
 "tests/**" = ["PLR2004"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+# Python 3.14 evaluates annotations only when they are read (PEP 649), so the import changes nothing the code
+# relies on, and PEP 749 plans to deprecate it. UP010 does not report it.
+"__future__.annotations".msg = "annotations are evaluated lazily on Python 3.14; remove the import"
 
 # basedpyright ignores [tool.pyright] once this section exists.
 [tool.basedpyright]

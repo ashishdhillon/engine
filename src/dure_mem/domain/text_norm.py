@@ -13,8 +13,6 @@ calling code or stored data is wrong, and it must not be reported as the caller'
 Standard library only.
 """
 
-from __future__ import annotations
-
 import hmac
 import json
 import math

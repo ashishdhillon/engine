@@ -1,7 +1,5 @@
 """can_see_scope, the visibility rule that the store's results are checked against."""
 
-from __future__ import annotations
-
 from typing import cast
 
 import pytest

@@ -1,7 +1,5 @@
 """Decoded JSON and constructors that tests handle loosely on purpose."""
 
-from __future__ import annotations
-
 from collections.abc import Callable
 from typing import cast
 

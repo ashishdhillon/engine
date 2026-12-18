@@ -1,7 +1,5 @@
 """The store port: every query runs in a unit of work bound to an authenticated caller."""
 
-from __future__ import annotations
-
 from contextlib import AbstractContextManager
 from typing import Protocol
 

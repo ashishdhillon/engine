@@ -5,8 +5,6 @@ the store's results with this function for every caller and scope and a mistake 
 mismatch.
 """
 
-from __future__ import annotations
-
 from dure_mem.domain.models import CallerPrincipal, ScopeRef
 
 

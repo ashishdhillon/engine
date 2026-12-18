@@ -4,8 +4,6 @@ The bearer middleware wraps the whole host, so the MCP route and REST routes pas
 Only /healthz is public.
 """
 
-from __future__ import annotations
-
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 

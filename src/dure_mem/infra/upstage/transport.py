@@ -4,8 +4,6 @@ send() classifies the outcome (never arrived, lost after sending, rate limited, 
 answer); the caller decides what each one costs.
 """
 
-from __future__ import annotations
-
 import http.client
 import json
 import math

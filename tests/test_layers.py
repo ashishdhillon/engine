@@ -4,8 +4,6 @@ CI runs this, so a breaking import fails the build. When a rule gets in the way,
 CONVENTIONS.md and ALLOWED here together.
 """
 
-from __future__ import annotations
-
 import ast
 import importlib.util
 import sys

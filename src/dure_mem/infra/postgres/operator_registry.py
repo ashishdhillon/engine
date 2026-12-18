@@ -1,8 +1,6 @@
 """Operator writes to the principal registry, tokens and the org seed. These run only with the migration role:
 the app role may not insert tokens or change principals."""
 
-from __future__ import annotations
-
 import secrets
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager

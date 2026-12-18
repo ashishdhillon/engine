@@ -1,7 +1,5 @@
 """What a Solar call costs: the price bands, the token counts of a call and the in-process budget."""
 
-from __future__ import annotations
-
 import logging
 import threading
 from collections.abc import Generator

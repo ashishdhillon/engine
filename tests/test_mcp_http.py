@@ -1,8 +1,6 @@
 """The MCP Streamable HTTP route in the FastAPI host, behind the same bearer check as REST routes, and the tool
 entry checks."""
 
-from __future__ import annotations
-
 import re
 import threading
 import time

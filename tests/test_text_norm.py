@@ -3,8 +3,6 @@
 Expected values are written here, not taken from the code.
 """
 
-from __future__ import annotations
-
 import struct
 import sys
 import unicodedata

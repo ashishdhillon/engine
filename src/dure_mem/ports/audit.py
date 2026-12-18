@@ -6,8 +6,6 @@ check calls it in a worker thread with anyio.to_thread.run_sync, never on the ev
 to call from several threads at once.
 """
 
-from __future__ import annotations
-
 from typing import Literal, Protocol
 
 from dure_mem.domain.models import CallerPrincipal

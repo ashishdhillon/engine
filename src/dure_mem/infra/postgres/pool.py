@@ -1,7 +1,5 @@
 """The app role's connection pool."""
 
-from __future__ import annotations
-
 from psycopg_pool import ConnectionPool, PoolTimeout
 
 from dure_mem.config import DbUrl, PoolSettings

@@ -8,8 +8,6 @@ worker thread with anyio.to_thread.run_sync, never on the event loop, so an impl
 from several threads at once.
 """
 
-from __future__ import annotations
-
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol

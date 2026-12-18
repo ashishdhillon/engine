@@ -1,7 +1,5 @@
 """The one connection type that code taking or returning a database connection is written against."""
 
-from __future__ import annotations
-
 from typing import TYPE_CHECKING
 
 # Imported for the type only, so this module loads no driver and tests/sql_check.py does not count it as

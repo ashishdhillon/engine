@@ -1,8 +1,6 @@
 """The principals of an org as the operator commands write them: the rules for org, principal and team ids,
 the set of principals a seed creates, and the refusals of the registry commands. No database here."""
 
-from __future__ import annotations
-
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass

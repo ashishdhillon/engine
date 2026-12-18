@@ -2,8 +2,6 @@
 the NameRules of domain/principals.py, so a value object refuses an id with the same message as the operator
 commands."""
 
-from __future__ import annotations
-
 from typing import cast, get_args
 
 import pytest

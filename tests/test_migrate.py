@@ -1,7 +1,5 @@
 """Which files in sql/ the migration runner applies."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 from dure_mem.infra.postgres.migrate import migration_files

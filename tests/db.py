@@ -1,7 +1,5 @@
 """Shared test helpers for the database tests. Fixtures that use them live in conftest.py."""
 
-from __future__ import annotations
-
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass

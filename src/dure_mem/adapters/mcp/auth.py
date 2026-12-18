@@ -8,8 +8,6 @@ The check runs as ASGI middleware around the whole host app rather than as a Fas
 route, which the host takes over from the SDK's own app, passes the same verifier as any REST route.
 """
 
-from __future__ import annotations
-
 import logging
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime

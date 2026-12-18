@@ -3,8 +3,6 @@ and refuse an empty URL, however it was given, and one libpq may read differentl
 LlmSettings refuses an empty or unsendable key and a budget that is not a finite non-negative number, and hides
 the key."""
 
-from __future__ import annotations
-
 import pytest
 from psycopg import conninfo
 

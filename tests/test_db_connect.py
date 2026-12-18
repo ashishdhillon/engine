@@ -1,7 +1,5 @@
 """The database password never reaches an exception, a traceback or a log line."""
 
-from __future__ import annotations
-
 import traceback
 
 import psycopg

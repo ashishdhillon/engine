@@ -10,8 +10,6 @@ A sink that raises is logged with the row (without its prompt HMAC) and the exce
 still returns its answer or raises its LlmUnavailableError: the call is paid and already counted in the budget.
 """
 
-from __future__ import annotations
-
 import hmac
 import json
 import logging

@@ -6,8 +6,6 @@ because the buckets need one knowledge revision per scope and seed-org creates n
 Every org reuses the same team and principal ids, so a missing org condition shows up as a leak.
 """
 
-from __future__ import annotations
-
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
