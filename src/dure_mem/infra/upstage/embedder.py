@@ -168,6 +168,8 @@ class SolarEmbedder:
     Synchronous: an async caller runs it in a worker thread (for example `anyio.to_thread.run_sync`).
     """
 
+    # budget and slots are shared with SolarLlm; the rest after settings are keyword-only collaborators a test can
+    # replace.
     def __init__(  # noqa: PLR0913
         self,
         settings: EmbedSettings,
