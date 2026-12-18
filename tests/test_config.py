@@ -365,13 +365,47 @@ def test_settings_refuse_an_endpoint_the_key_must_not_go_to(make: MakeSettings, 
 
 
 @pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
-@pytest.mark.parametrize("base_url", ["https://api.upstage.ai/v1", "http://127.0.0.1:8080/v1", "http://localhost/v1"])
+@pytest.mark.parametrize(
+    "base_url",
+    [
+        "https://api.upstage.ai/v1",
+        "http://127.0.0.1:8080/v1",
+        "http://localhost/v1",
+        # Any spelling of loopback, not only the exact names the server's Host check takes.
+        "http://[::1]:8080/v1",
+        "http://LOCALHOST/v1",
+        "http://127.0.0.2/v1",
+    ],
+)
 def test_settings_take_https_or_plain_http_to_a_loopback_host(make: MakeSettings, base_url: str) -> None:
     make(base_url=base_url)
 
 
 @pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
-@pytest.mark.parametrize("timeout", [0.0, -1.0, math.nan, math.inf])
+@pytest.mark.parametrize(
+    "base_url",
+    [" https://api.upstage.ai/v1", "https://api.upstage.ai/v1\n", "https://api.upstage.ai/v1\t"],
+    ids=["leading-space", "trailing-newline", "trailing-tab"],
+)
+def test_settings_refuse_a_base_url_with_surrounding_spaces_or_control_characters(
+    make: MakeSettings, base_url: str
+) -> None:
+    with pytest.raises(ValueError, match="surrounding spaces or control characters"):
+        make(base_url=base_url)
+
+
+@pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
+def test_settings_refuse_a_port_that_is_not_a_number(make: MakeSettings) -> None:
+    with pytest.raises(ValueError, match="port that is not a number"):
+        make(base_url="https://api.upstage.ai:abc/v1")
+
+
+@pytest.mark.parametrize("make", ENDPOINT_SETTINGS)
+@pytest.mark.parametrize(
+    "timeout",
+    [0.0, -1.0, math.nan, math.inf, True, 10**400],
+    ids=["zero", "negative", "nan", "inf", "bool", "past-float"],
+)
 def test_settings_refuse_a_timeout_that_is_not_a_finite_number_above_zero(make: MakeSettings, timeout: float) -> None:
     with pytest.raises(ValueError, match="timeout must be a finite number"):
         make(timeout=timeout)

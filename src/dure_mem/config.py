@@ -235,12 +235,30 @@ def check_endpoint(owner: str, base_url: str, timeout: float) -> None:
     """Refuses an endpoint the API key must not be sent to, or a timeout that is not a finite number of seconds above
     0. The key goes out as a Bearer header, so the URL must be https; plain http is allowed only to a loopback host,
     for a test server on the same machine."""
+    if base_url != base_url.strip() or not base_url.isprintable():
+        # urllib would strip or keep these and fail only when the request is sent; refuse them where they are read.
+        raise ValueError(f"{owner}.base_url has surrounding spaces or control characters, got {base_url!r}")
     parts = urllib.parse.urlsplit(base_url)
-    secure = parts.scheme == "https" or (parts.scheme == "http" and _is_loopback_spelling(parts.hostname or ""))
-    if not parts.hostname or not secure:
+    try:
+        _ = parts.port  # a port that is not a number raises here, not at the first call
+    except ValueError:
+        raise ValueError(f"{owner}.base_url has a port that is not a number, got {base_url!r}") from None
+    allowed_scheme = parts.scheme == "https" or (parts.scheme == "http" and _is_loopback_spelling(parts.hostname or ""))
+    if not parts.hostname or not allowed_scheme:
         raise ValueError(f"{owner}.base_url must be an https URL (http only to a loopback host), got {base_url!r}")
-    if not (math.isfinite(timeout) and timeout > 0):
+    if not _is_seconds(timeout):
         raise ValueError(f"{owner}.timeout must be a finite number of seconds above 0, got {timeout!r}")
+
+
+def _is_seconds(value: object) -> bool:
+    """Whether value is a finite number above 0. Takes object: a caller outside the type checker may pass anything.
+    A bool is refused, and an int too large for a float is not finite."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    try:
+        return math.isfinite(value) and value > 0
+    except OverflowError:
+        return False
 
 
 LLM_KEY_ENV = "UPSTAGE_API_KEY"
