@@ -27,6 +27,7 @@ from typing import cast
 from dure_mem.config import EMBED_MAX_REQUEST_TOKENS, EMBED_PASSAGE_MODEL, EMBED_QUERY_MODEL, EmbedSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import nfc
+from dure_mem.domain.vectors import vector_problem
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage.ledger_write import PendingRow, ledger_after
 from dure_mem.infra.upstage.model_ids import ModelIdWarnings
@@ -69,24 +70,26 @@ class Embedded:
     usage: Usage | None  # None when the response has no usable prompt_tokens
 
 
-# The largest finite float32. pgvector stores each value as a float32, so a larger value cannot be stored.
-_FLOAT32_MAX = 3.4028234663852886e38
+def _vector(value: object) -> Vector | str:
+    """value as a Vector, or why it is not one by vector_problem, the rule the store applies too."""
+    problem = vector_problem(value, EMBEDDING_DIM)
+    if problem is not None:
+        return problem
+    return tuple(float(item) for item in cast("Sequence[int | float]", value))
 
 
-def _vector(value: object) -> Vector | None:
-    """value as a Vector, or None unless it is a list of EMBEDDING_DIM numbers that float32 can hold."""
-    if not isinstance(value, list):
-        return None
-    items = cast("list[object]", value)
-    if len(items) != EMBEDDING_DIM:
-        return None
-    numbers: list[float] = []
-    for item in items:
-        # abs() <= the float32 maximum is False for NaN and the infinities too, and an int that passes fits a float.
-        if isinstance(item, bool) or not isinstance(item, int | float) or not abs(item) <= _FLOAT32_MAX:
-            return None
-        numbers.append(float(item))
-    return tuple(numbers)
+def _one_model(metas: Sequence[EmbedCallMeta]) -> str:
+    """The one model every batch of a call was answered by.
+
+    A call answered by one model other than the pinned one is only warned about (ModelIdWarnings): its vectors are
+    still comparable with each other, and the meta names the model they came from. Batches that name different models
+    are refused, because one call's vectors would then belong to two models. Every batch is paid and in the ledger by
+    the time this runs.
+    """
+    models = sorted({m.model for m in metas})
+    if len(models) > 1:
+        raise LlmUnavailableError("invalid_response", f"batches answered by different models: {', '.join(models)}")
+    return models[0]
 
 
 def _usage(value: object) -> Usage | None:
@@ -126,8 +129,8 @@ def read_embeddings_200(body: bytes, count: int) -> Embedded | Unreadable:
         if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < count or index in by_index:
             return Unreadable("an embedding without its own index within the inputs")
         vector = _vector(entry.get("embedding"))
-        if vector is None:
-            return Unreadable(f"embedding {index} is not {EMBEDDING_DIM} float32 numbers")
+        if isinstance(vector, str):
+            return Unreadable(f"embedding {index} {vector}")
         by_index[index] = vector
     model_id = envelope.get("model")
     return Embedded(
@@ -224,13 +227,8 @@ class SolarEmbedder:
             metas.append(meta)
         if not metas:
             return [], EmbedCallMeta(self.passage_model, 0, 0.0)
-        models = sorted({m.model for m in metas})
-        if len(models) > 1:
-            # The model id is stored with each vector, and vectors of two models are not comparable. Every batch is
-            # paid and in the ledger by now.
-            raise LlmUnavailableError("invalid_response", f"batches answered by different models: {', '.join(models)}")
         return vectors, EmbedCallMeta(
-            models[0], sum(m.input_tokens for m in metas), sum(m.estimated_usd for m in metas)
+            _one_model(metas), sum(m.input_tokens for m in metas), sum(m.estimated_usd for m in metas)
         )
 
     def embed_query(self, text: str, *, scope: ScopeRef) -> tuple[Vector, EmbedCallMeta]:

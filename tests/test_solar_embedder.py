@@ -19,6 +19,7 @@ import pytest
 from dure_mem.config import EMBED_MAX_REQUEST_TOKENS, EmbedSettings, LlmSettings
 from dure_mem.domain.models import ScopeRef
 from dure_mem.domain.text_norm import SurrogateError, embed_text_hmac
+from dure_mem.domain.vectors import FLOAT32_MAX
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.hash_embedder import HashEmbedder, hash_vector
 from dure_mem.infra.upstage import embedder as embedder_module
@@ -433,6 +434,17 @@ def test_batches_answered_by_different_models_are_refused_after_each_is_paid():
     assert len(rows) == 2
 
 
+def test_a_middle_batch_answered_by_another_model_is_refused():
+    other = "solar-embedding-2-passage-251201"
+    script = Script(ok([unit(0)]), ok([unit(1)], model=other), ok([unit(2)]))
+    solar, rows, _ = embedder(script, batch_size=1)
+    with pytest.raises(LlmUnavailableError) as e:
+        solar.embed_passages(["text 0", "text 1", "text 2"], scope=SCOPE)
+    assert e.value.reason == "invalid_response"
+    assert other in str(e.value)
+    assert len(rows) == 3
+
+
 def test_an_answer_from_another_model_is_recorded_under_that_model_and_warned_once(caplog: pytest.LogCaptureFixture):
     other = "solar-embedding-2-passage-251201"
     script = Script(ok([unit(0)], model=other), ok([unit(0)], model=other))
@@ -456,13 +468,15 @@ def test_an_answer_from_another_model_is_recorded_under_that_model_and_warned_on
         (ok([unit(0), unit(1)], indexes=[0, 0]), "an embedding without its own index within the inputs"),
         (ok([unit(0), unit(1)], indexes=[0, 2]), "an embedding without its own index within the inputs"),
         (ok([unit(0), unit(1)], indexes=[0, True]), "an embedding without its own index within the inputs"),
-        (ok([unit(0), [1.0] * (EMBEDDING_DIM - 1)]), "embedding 1 is not 1024 float32 numbers"),
-        (ok([unit(0), [1.0] * (EMBEDDING_DIM + 1)]), "embedding 1 is not 1024 float32 numbers"),
-        (ok([unit(0), [*unit(0)[:-1], "0.5"]]), "embedding 1 is not 1024 float32 numbers"),
-        (ok([unit(0), [*unit(0)[:-1], True]]), "embedding 1 is not 1024 float32 numbers"),
-        (ok([unit(0), [*unit(0)[:-1], 10**400]]), "embedding 1 is not 1024 float32 numbers"),
-        (ok([unit(0), [*unit(0)[:-1], 1e39]]), "embedding 1 is not 1024 float32 numbers"),
-        (ok([unit(0), [*unit(0)[:-1], -1e39]]), "embedding 1 is not 1024 float32 numbers"),
+        (ok([unit(0), [1.0] * (EMBEDDING_DIM - 1)]), "embedding 1 has 1023 values, not 1024"),
+        (ok([unit(0), [1.0] * (EMBEDDING_DIM + 1)]), "embedding 1 has 1025 values, not 1024"),
+        (ok([unit(0), [*unit(0)[:-1], "0.5"]]), "embedding 1 value 1023 is not a number float32 can hold"),
+        (ok([unit(0), [*unit(0)[:-1], True]]), "embedding 1 value 1023 is not a number float32 can hold"),
+        (ok([unit(0), [*unit(0)[:-1], 10**400]]), "embedding 1 value 1023 is not a number float32 can hold"),
+        (ok([unit(0), [*unit(0)[:-1], 1e39]]), "embedding 1 value 1023 is not a number float32 can hold"),
+        (ok([unit(0), [*unit(0)[:-1], -1e39]]), "embedding 1 value 1023 is not a number float32 can hold"),
+        (ok([unit(0), [0.0] * EMBEDDING_DIM]), "embedding 1 is all zeros once stored as float32"),
+        (ok([unit(0), [1e-50] * EMBEDDING_DIM]), "embedding 1 is all zeros once stored as float32"),
         (HttpResponse(200, {}, b"[" * 200_000), "envelope: RecursionError"),
     ],
     ids=[
@@ -479,6 +493,8 @@ def test_an_answer_from_another_model_is_recorded_under_that_model_and_warned_on
         "int-past-float",
         "past-float32",
         "past-float32-negative",
+        "zero",
+        "zero-as-float32",
         "too-deep",
     ],
 )
@@ -492,6 +508,13 @@ def test_an_unreadable_answer_fails_as_invalid_response_and_is_still_charged(res
     (row,) = rows
     assert row.usd_is_estimate
     assert budget.spent_usd == row.estimated_usd > 0
+
+
+def test_a_vector_holding_the_float32_maximum_is_taken():
+    vector = [FLOAT32_MAX, -FLOAT32_MAX, *([0.0] * (EMBEDDING_DIM - 2))]
+    solar, _, _ = embedder(Script(ok([vector], model=QUERY)))
+    got, _ = solar.embed_query("q", scope=SCOPE)
+    assert got == tuple(vector)
 
 
 def test_a_nan_in_a_vector_is_unreadable():
