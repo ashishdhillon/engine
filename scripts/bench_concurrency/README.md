@@ -11,7 +11,7 @@ Four processes on one machine, plus Postgres:
 
 | process | module | what it is |
 |---|---|---|
-| bench server | `server.py` | the engine app built as `dure-serve` builds it, in one uvicorn process, with a bench-only tool |
+| bench server | `server.py`, or `async_path/server.py` for the async path | the engine app built as `dure-serve` builds it, in one uvicorn process, with a bench-only tool |
 | fake LLM | `stub_llm.py` | a Solar-shaped chat completions server with a latency drawn per request |
 | load generator | `loadgen.py` | N clients in a closed loop, each sending `tools/call bench_call` with a bearer token |
 | runner | `run.py` | starts the other three for one combination, waits for the work to drain, stops them |
@@ -147,6 +147,36 @@ the thread limit raised where needed in stage 1: each stage 1 combination passes
 the two side by side. Stage 2 passes when each (per-key limit, pool, clients) group passes at
 one of its two thread limits, since the plan allows raising the thread limit where needed. The decision rule is
 the issue's, applied to those two results.
+
+## The async path (`async_path/`)
+
+The decision rule says to build an async prototype of the same path and compare it with sync when stage 1 fails.
+`async_path/server.py` is that path, async end to end:
+
+- the bearer check (`auth.py`) and the tool are `async def`, with no `to_thread`;
+- the pool and the store (`store.py`) run on psycopg's `AsyncConnectionPool`, with the sync store's admission,
+  transaction modes, timeouts, SQL and error translation;
+- the Solar call (`llm.py`) runs on one `httpx2.AsyncClient` per process, with `SolarLlm`'s request, billing and
+  budget reused unchanged;
+- CallSlots are on anyio semaphores; the send has the same retries and classification as `transport.send`.
+
+At the 504 the SDK cancels the async tool. A call cancelled while its request is out is charged its reservation, and
+its ledger row is written under a shielded scope. Cleanup awaits (rollback, returning a connection) are shielded too.
+
+`loop_hooks.py` runs in both servers. It counts `anyio.to_thread.run_sync` calls and `run_in_executor`
+submissions, and logs every event-loop callback of 50 ms or longer, so a run shows whether the path took a worker
+thread.
+
+Stages for the comparison, all in `combos.py`:
+
+- `async-stage1`, `async-stage2` and `async-timelimit` are the plan's points on the async path, at a 40-thread
+  limit;
+- `timelimit-raised` is the sync time-limit run at 200 threads;
+- `tls-sync` and `tls-async` are one pair over HTTPS (stage 1, long latency, 80 clients). The runner makes a
+  self-signed certificate with `openssl`, and both clients trust it through `SSL_CERT_FILE`.
+
+`run matrix --stages stage2 --threads 200` reruns only stage 2's 200-thread combinations.
+`compare.py --bench-dir DIR` prints sync and async side by side.
 
 ## Limits of the setup
 

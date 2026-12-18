@@ -1,13 +1,26 @@
 """The combinations the plan in issue #69 fixes: stage 1 (today's settings), stage 2 (other providers) and the
-time-limit run."""
+time-limit run; stage 1 at a raised thread limit; and the same runs on the async path, for the comparison the decision
+rule calls for when stage 1 fails."""
 
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, get_args
 
 from scripts.bench_concurrency.latency import LatencyName
 
-Stage = Literal["stage1", "stage1-raised", "stage2", "timelimit"]
-STAGES: tuple[Stage, ...] = ("stage1", "stage1-raised", "stage2", "timelimit")
+Stage = Literal[
+    "stage1",
+    "stage1-raised",
+    "stage2",
+    "timelimit",
+    "timelimit-raised",
+    "async-stage1",
+    "async-stage2",
+    "async-timelimit",
+    "tls-sync",
+    "tls-async",
+]
+STAGES: tuple[Stage, ...] = get_args(Stage)
+Stack = Literal["sync", "async"]
 
 # Stages 1 and 2: high enough that queueing for the LLM slots alone cannot reach it, so a 504 there is a stack
 # problem. The time-limit run uses a short limit on purpose.
@@ -29,6 +42,12 @@ class Combination:
     pool: int
     clients: int
     time_limit_s: float = DEFAULT_TIME_LIMIT_S
+    stack: Stack = "sync"
+    tls: bool = False  # the stub serves HTTPS
+
+    @property
+    def is_time_limit_run(self) -> bool:
+        return self.time_limit_s == TIME_LIMIT_RUN_S
 
     @property
     def per_org(self) -> int:
@@ -67,11 +86,45 @@ TIME_LIMIT: tuple[Combination, ...] = (
     Combination("timelimit", "long", per_key=8, threads=40, pool=10, clients=20, time_limit_s=TIME_LIMIT_RUN_S),
 )
 
+TIME_LIMIT_RAISED: tuple[Combination, ...] = tuple(
+    Combination("timelimit-raised", c.latency, c.per_key, RAISED_THREADS, c.pool, c.clients, c.time_limit_s)
+    for c in TIME_LIMIT
+)
+
+# The async path runs at stage 1's 40 threads: it should take none, and a thread it did take would show as waiting.
+ASYNC_THREADS = 40
+ASYNC_STAGE1: tuple[Combination, ...] = tuple(
+    Combination("async-stage1", c.latency, c.per_key, ASYNC_THREADS, c.pool, c.clients, stack="async") for c in STAGE1
+)
+# One combination per stage 2 group (per-key, pool, clients): the thread limit is not an axis for the async path.
+ASYNC_STAGE2: tuple[Combination, ...] = tuple(
+    Combination("async-stage2", "long", c.per_key, ASYNC_THREADS, c.pool, c.clients, stack="async")
+    for c in STAGE2
+    if c.threads == RAISED_THREADS
+)
+ASYNC_TIME_LIMIT: tuple[Combination, ...] = tuple(
+    Combination("async-timelimit", c.latency, c.per_key, ASYNC_THREADS, c.pool, c.clients, c.time_limit_s, "async")
+    for c in TIME_LIMIT
+)
+# One sync/async pair over HTTPS: stage 1, long latency, 80 clients; sync at the raised thread limit.
+TLS_SYNC: tuple[Combination, ...] = (
+    Combination("tls-sync", "long", per_key=8, threads=RAISED_THREADS, pool=10, clients=80, tls=True),
+)
+TLS_ASYNC: tuple[Combination, ...] = (
+    Combination("tls-async", "long", per_key=8, threads=ASYNC_THREADS, pool=10, clients=80, stack="async", tls=True),
+)
+
 MATRIX: dict[Stage, tuple[Combination, ...]] = {
     "stage1": STAGE1,
     "stage1-raised": STAGE1_RAISED,
     "stage2": STAGE2,
     "timelimit": TIME_LIMIT,
+    "timelimit-raised": TIME_LIMIT_RAISED,
+    "async-stage1": ASYNC_STAGE1,
+    "async-stage2": ASYNC_STAGE2,
+    "async-timelimit": ASYNC_TIME_LIMIT,
+    "tls-sync": TLS_SYNC,
+    "tls-async": TLS_ASYNC,
 }
 
 

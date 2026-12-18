@@ -103,6 +103,15 @@ class RunMetrics:
     stub_cpu_max_pct: float
     loadgen_cpu_p95_pct: float
     loadgen_cpu_max_pct: float
+    # The loop hooks (loop_hooks.py): worker-thread hand-offs inside the measured window and over the whole run,
+    # event-loop callbacks of 50 ms or longer over the whole run, and the loop lag's spread.
+    to_thread_in_window: float
+    to_thread_total: float
+    executor_total: float
+    slow_callbacks: float
+    slowest_callback_ms: float
+    loop_lag_p50_ms: float
+    loop_lag_max_ms: float
 
 
 @dataclass(frozen=True)
@@ -266,8 +275,11 @@ def after_504(data: RunData) -> After504:
         if t504 is not None:
             answered[row.request_id] = t504
     after = [a for i in answered if (a := work_after_504(data.events[i].times)) is not None]
+    # Answered after the 504: the engine kept waiting for it. A call the engine hung up on is logged 499 instead.
     stub_after = sum(
-        1 for s in data.stub if s["request_id"] in answered and float(s["end"]) > answered[s["request_id"]]
+        1
+        for s in data.stub
+        if s["status"] == "200" and s["request_id"] in answered and float(s["end"]) > answered[s["request_id"]]
     )
     ledger_after = sum(1 for i, t504 in answered.items() if data.events[i].times.get("ledger_end", 0.0) > t504)
     return After504(max(after, default=math.nan), _p(after, 95), stub_after, ledger_after)
@@ -287,6 +299,14 @@ def run_metrics(data: RunData) -> RunMetrics:
     server_pct = core_percent(server_cpu)
     stub_pct = core_percent(_in_window(data.stub_cpu, data.window))
     loadgen_pct = core_percent(_in_window(data.loadgen_cpu, data.window))
+
+    def counter(name: str, samples: Sequence[Mapping[str, str]]) -> float:
+        values = [float(s[name]) for s in samples if s.get(name)]
+        return values[-1] - values[0] if len(values) > 1 else math.nan
+
+    def total(name: str) -> float:
+        values = [float(s[name]) for s in data.all_samples if s.get(name)]
+        return values[-1] if values else math.nan
 
     def spent(index: int) -> float:
         return server_cpu[-1][index] - server_cpu[0][index] if len(server_cpu) > 1 else math.nan
@@ -337,6 +357,13 @@ def run_metrics(data: RunData) -> RunMetrics:
         stub_cpu_max_pct=max(stub_pct, default=math.nan),
         loadgen_cpu_p95_pct=_p(loadgen_pct, 95),
         loadgen_cpu_max_pct=max(loadgen_pct, default=math.nan),
+        to_thread_in_window=counter("to_thread_calls", data.samples),
+        to_thread_total=total("to_thread_calls"),
+        executor_total=total("executor_calls"),
+        slow_callbacks=total("slow_callbacks"),
+        slowest_callback_ms=total("slowest_callback_ms"),
+        loop_lag_p50_ms=_p(data.lags_ms, 50),
+        loop_lag_max_ms=max(data.lags_ms, default=math.nan),
     )
 
 
@@ -348,7 +375,7 @@ def judge(combo: Combination, m: RunMetrics) -> Verdict:
     """Stages 1 and 2: the time the stack adds, errors, 504s and memory. Every failed answer other than a 504
     counts with the 500s and 503s; an LLM failure is an answer (queued for judging), not an error. The time-limit
     run: every call's work ends within 10 s of its 504."""
-    if combo.stage == "timelimit":
+    if combo.is_time_limit_run:
         return Verdict(back_to_idle_ok=m.http_504 == 0 or m.work_after_504_max_s <= BACK_TO_IDLE_LIMIT_S)
     return Verdict(
         stack_ok=m.stack_p95_s <= STACK_P95_LIMIT_S,
@@ -406,15 +433,15 @@ def load(bench_dir: Path) -> dict[Combination, list[RunMetrics]]:
     return found
 
 
-def _fmt(value: float, digits: int = 1) -> str:
+def fmt(value: float, digits: int = 1) -> str:
     return "-" if math.isnan(value) else f"{value:.{digits}f}"
 
 
-def _mark(ok: bool | None) -> str:
+def mark(ok: bool | None) -> str:
     return "n/a" if ok is None else ("pass" if ok else "FAIL")
 
 
-def _table(header: Sequence[str], rows: Iterable[Sequence[str]]) -> list[str]:
+def table(header: Sequence[str], rows: Iterable[Sequence[str]]) -> list[str]:
     return ["| " + " | ".join(header) + " |", "|" + "---|" * len(header), *("| " + " | ".join(r) + " |" for r in rows)]
 
 
@@ -422,58 +449,58 @@ def render(found: Mapping[Combination, list[RunMetrics]], note: str = "") -> str
     medians = {combo: median_metrics(runs) for combo, runs in found.items()}
     verdicts = {combo: judge(combo, m) for combo, m in medians.items()}
     lines = ["## Latency split (median of repeats, seconds)", ""]
-    lines += _table(
+    lines += table(
         ["combination", "runs", "calls/s", "total p50", "p95", "p99", "stack adds p50", "p95", "p99",
          "slot wait p50", "p95", "stub p50", "p95"],
-        ([c.name, str(len(found[c])), _fmt(m.throughput, 2), _fmt(m.total_p50_s), _fmt(m.total_p95_s),
-          _fmt(m.total_p99_s), _fmt(m.stack_p50_s, 3), _fmt(m.stack_p95_s, 3), _fmt(m.stack_p99_s, 3),
-          _fmt(m.slot_wait_p50_s), _fmt(m.slot_wait_p95_s), _fmt(m.stub_p50_s), _fmt(m.stub_p95_s)]
+        ([c.name, str(len(found[c])), fmt(m.throughput, 2), fmt(m.total_p50_s), fmt(m.total_p95_s),
+          fmt(m.total_p99_s), fmt(m.stack_p50_s, 3), fmt(m.stack_p95_s, 3), fmt(m.stack_p99_s, 3),
+          fmt(m.slot_wait_p50_s), fmt(m.slot_wait_p95_s), fmt(m.stub_p50_s), fmt(m.stub_p95_s)]
          for c, m in medians.items()),
     )  # fmt: skip
     lines += ["", "## Answers and resources (median of repeats)", ""]
-    lines += _table(
+    lines += table(
         ["combination", "calls", "ok", "LLM failed", "500", "503", "504", "other", "peak threads", "peak RSS MB",
          "pool waiters p95", "slot waiters p95", "thread waiters p95", "loop lag p95 ms", "pg conns max"],
-        ([c.name, _fmt(m.calls, 0), _fmt(m.ok, 0), _fmt(m.llm_failed, 0), _fmt(m.http_500, 0), _fmt(m.http_503, 0),
-          _fmt(m.http_504, 0), _fmt(m.other_errors, 0), _fmt(m.peak_threads, 0), _fmt(m.peak_rss_mb, 0),
-          _fmt(m.pool_waiting_p95, 0), _fmt(m.slots_waiting_p95, 0), _fmt(m.threads_waiting_p95, 0),
-          _fmt(m.loop_lag_p95_ms), _fmt(m.pg_connections_max, 0)]
+        ([c.name, fmt(m.calls, 0), fmt(m.ok, 0), fmt(m.llm_failed, 0), fmt(m.http_500, 0), fmt(m.http_503, 0),
+          fmt(m.http_504, 0), fmt(m.other_errors, 0), fmt(m.peak_threads, 0), fmt(m.peak_rss_mb, 0),
+          fmt(m.pool_waiting_p95, 0), fmt(m.slots_waiting_p95, 0), fmt(m.threads_waiting_p95, 0),
+          fmt(m.loop_lag_p95_ms), fmt(m.pg_connections_max, 0)]
          for c, m in medians.items()),
     )  # fmt: skip
     lines += ["", "## Where the stack's time went (median of repeats, seconds)", ""]
-    lines += _table(
+    lines += table(
         ["combination", "token check waits for a thread p50", "p95", "token check end to tool start p50", "p95",
          "3 reads p50", "ledger write p50"],
-        ([c.name, _fmt(m.auth_wait_p50_s, 3), _fmt(m.auth_wait_p95_s, 3), _fmt(m.to_tool_p50_s, 3),
-          _fmt(m.to_tool_p95_s, 3), _fmt(m.reads_p50_s, 3), _fmt(m.ledger_p50_s, 3)]
+        ([c.name, fmt(m.auth_wait_p50_s, 3), fmt(m.auth_wait_p95_s, 3), fmt(m.to_tool_p50_s, 3),
+          fmt(m.to_tool_p95_s, 3), fmt(m.reads_p50_s, 3), fmt(m.ledger_p50_s, 3)]
          for c, m in medians.items()),
     )  # fmt: skip
     lines += ["", "## CPU (median of repeats; percent of one core, per second, inside the measured window)", ""]
-    lines += _table(
+    lines += table(
         ["combination", "server p50 %", "p95 %", "max %", "server user s", "server system s", "stub p95 %",
          "stub max %", "load generator p95 %", "load generator max %"],
-        ([c.name, _fmt(m.server_cpu_p50_pct, 0), _fmt(m.server_cpu_p95_pct, 0), _fmt(m.server_cpu_max_pct, 0),
-          _fmt(m.server_user_s), _fmt(m.server_sys_s), _fmt(m.stub_cpu_p95_pct, 0), _fmt(m.stub_cpu_max_pct, 0),
-          _fmt(m.loadgen_cpu_p95_pct, 0), _fmt(m.loadgen_cpu_max_pct, 0)]
+        ([c.name, fmt(m.server_cpu_p50_pct, 0), fmt(m.server_cpu_p95_pct, 0), fmt(m.server_cpu_max_pct, 0),
+          fmt(m.server_user_s), fmt(m.server_sys_s), fmt(m.stub_cpu_p95_pct, 0), fmt(m.stub_cpu_max_pct, 0),
+          fmt(m.loadgen_cpu_p95_pct, 0), fmt(m.loadgen_cpu_max_pct, 0)]
          for c, m in medians.items()),
     )  # fmt: skip
     lines += _side_by_side(medians, verdicts)
     tails = [(c, m) for c, m in medians.items() if m.http_504 > 0]
     if tails:
         lines += ["", "## After a 504 (median of repeats)", ""]
-        lines += _table(
+        lines += table(
             ["combination", "504s", "work after its 504 max s", "p95 s", "stub calls ending after their 504",
              "ledger rows committed after their 504", "drain after the load stopped s"],
-            ([c.name, _fmt(m.http_504, 0), _fmt(m.work_after_504_max_s), _fmt(m.work_after_504_p95_s),
-              _fmt(m.stub_after_504, 0), _fmt(m.ledger_after_504, 0), _fmt(m.drain_after_load_s)]
+            ([c.name, fmt(m.http_504, 0), fmt(m.work_after_504_max_s), fmt(m.work_after_504_p95_s),
+              fmt(m.stub_after_504, 0), fmt(m.ledger_after_504, 0), fmt(m.drain_after_load_s)]
              for c, m in tails),
         )  # fmt: skip
     lines += ["", "## Pass criteria", ""]
-    lines += _table(
+    lines += table(
         ["combination", "stack adds p95 <= 1 s", "no 500/503/other", "no 504", "RSS <= 1 GB",
          "work ends <= 10 s after its 504", "result"],
-        ([c.name, _mark(v.stack_ok), _mark(v.errors_ok), _mark(v.no_504_ok), _mark(v.rss_ok),
-          _mark(v.back_to_idle_ok), f"**{_mark(v.passed)}**"]
+        ([c.name, mark(v.stack_ok), mark(v.errors_ok), mark(v.no_504_ok), mark(v.rss_ok),
+          mark(v.back_to_idle_ok), f"**{mark(v.passed)}**"]
          for c, v in verdicts.items()),
     )  # fmt: skip
     stage1, stage2 = stage_passes("stage1", verdicts), stage_passes("stage2", verdicts)
@@ -481,15 +508,15 @@ def render(found: Mapping[Combination, list[RunMetrics]], note: str = "") -> str
         "",
         "## Decision",
         "",
-        f"- stage 1: {_stage_text(stage1)}",
-        f"- stage 2: {_stage_text(stage2)}",
-        f"- time-limit run: {_stage_text(stage_passes('timelimit', verdicts))}",
+        f"- stage 1: {stage_text(stage1)}",
+        f"- stage 2: {stage_text(stage2)}",
+        f"- time-limit run: {stage_text(stage_passes('timelimit', verdicts))}",
         f"- decision rule: {decision(stage1, stage2)}",
     ]
     raised = stage1_passes_with_raise(verdicts)
     if raised is not None:
         lines += [
-            f"- stage 1 with the thread limit raised where needed: {_stage_text(raised)}",
+            f"- stage 1 with the thread limit raised where needed: {stage_text(raised)}",
             f"- decision rule with the raise covering stage 1: {decision(raised, stage2)}",
         ]
     if note:
@@ -505,9 +532,9 @@ def _side_by_side(medians: Mapping[Combination, RunMetrics], verdicts: Mapping[C
 
     def cells(c: Combination) -> list[str]:
         m, v = medians[c], verdicts[c]
-        return [_fmt(m.stack_p95_s, 3), _fmt(m.slot_wait_p95_s), _fmt(m.total_p95_s), _fmt(m.throughput, 2),
-                _fmt(m.threads_waiting_p95, 0), _fmt(m.peak_threads, 0), _fmt(m.peak_rss_mb, 0),
-                _fmt(m.server_cpu_p95_pct, 0), _mark(v.passed)]  # fmt: skip
+        return [fmt(m.stack_p95_s, 3), fmt(m.slot_wait_p95_s), fmt(m.total_p95_s), fmt(m.throughput, 2),
+                fmt(m.threads_waiting_p95, 0), fmt(m.peak_threads, 0), fmt(m.peak_rss_mb, 0),
+                fmt(m.server_cpu_p95_pct, 0), mark(v.passed)]  # fmt: skip
 
     header = ["stack adds p95 s", "slot wait p95 s", "total p95 s", "calls/s", "thread waiters p95", "peak threads",
               "peak RSS MB", "server CPU p95 %", "result"]  # fmt: skip
@@ -515,7 +542,7 @@ def _side_by_side(medians: Mapping[Combination, RunMetrics], verdicts: Mapping[C
         "",
         f"## Stage 1 at {STAGE1[0].threads} and {STAGE1_RAISED[0].threads} threads (median of repeats)",
         "",
-        *_table(
+        *table(
             [
                 "latency, clients",
                 *(f"{h} @{STAGE1[0].threads}" for h in header),
@@ -526,8 +553,8 @@ def _side_by_side(medians: Mapping[Combination, RunMetrics], verdicts: Mapping[C
     ]
 
 
-def _stage_text(result: bool | None) -> str:
-    return "incomplete" if result is None else _mark(result)
+def stage_text(result: bool | None) -> str:
+    return "incomplete" if result is None else mark(result)
 
 
 def write_runs_csv(found: Mapping[Combination, list[RunMetrics]], path: Path) -> None:

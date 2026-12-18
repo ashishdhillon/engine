@@ -20,14 +20,21 @@ from dure_mem.infra.postgres.pool import Pool
 from dure_mem.infra.upstage.llm_client import SolarLlm, hmac_sha256
 from dure_mem.infra.upstage.transport import HttpResponse
 from scripts.bench_concurrency.combos import (
+    ASYNC_STAGE1,
+    ASYNC_STAGE2,
+    ASYNC_TIME_LIMIT,
     MATRIX,
     STAGE1,
     STAGE1_RAISED,
     STAGE2,
     TIME_LIMIT,
+    TIME_LIMIT_RAISED,
+    TLS_ASYNC,
+    TLS_SYNC,
     Combination,
     by_name,
 )
+from scripts.bench_concurrency.compare import rows
 from scripts.bench_concurrency.cpu import CpuRecorder, core_percent
 from scripts.bench_concurrency.latency import PROFILES, Z_95, LatencyName, LatencyProfile
 from scripts.bench_concurrency.loadgen import classify
@@ -144,7 +151,7 @@ def test_plan_finishes_each_stage_before_the_next_and_caps_stage2_repeats() -> N
 
 
 def test_stages_get_a_time_limit_queueing_cannot_reach_and_the_org_limit_equals_the_key_limit() -> None:
-    for combo in (*STAGE1, *STAGE1_RAISED, *STAGE2):
+    for combo in (*STAGE1, *STAGE1_RAISED, *STAGE2, *ASYNC_STAGE1, *ASYNC_STAGE2, *TLS_SYNC, *TLS_ASYNC):
         assert combo.time_limit_s == 900.0
     assert all(c.per_org == c.per_key for stage in MATRIX.values() for c in stage)
 
@@ -162,6 +169,43 @@ def test_raised_stage1_differs_from_stage1_only_in_the_thread_limit() -> None:
             base.time_limit_s,
         )
     assert STAGE1_RAISED[0].name == "stage1-raised-short-k8-t200-p10-c20"
+
+
+def test_async_runs_cover_the_same_points_as_sync() -> None:
+    assert [(c.latency, c.per_key, c.pool, c.clients) for c in ASYNC_STAGE1] == [
+        (c.latency, c.per_key, c.pool, c.clients) for c in STAGE1
+    ]
+    assert {(c.per_key, c.pool, c.clients) for c in ASYNC_STAGE2} == {(c.per_key, c.pool, c.clients) for c in STAGE2}
+    assert len(ASYNC_STAGE2) == 8
+    assert all(c.stack == "async" for c in (*ASYNC_STAGE1, *ASYNC_STAGE2, *ASYNC_TIME_LIMIT, *TLS_ASYNC))
+    assert all(c.stack == "sync" for stage in ("stage1", "stage1-raised", "stage2", "timelimit") for c in MATRIX[stage])
+    assert ASYNC_TIME_LIMIT[0].is_time_limit_run
+    assert TIME_LIMIT_RAISED[0].threads == 200
+    assert TIME_LIMIT_RAISED[0].is_time_limit_run
+
+
+def test_the_https_pair_is_stage1_long_at_80_clients_on_each_side() -> None:
+    (sync,), (async_,) = TLS_SYNC, TLS_ASYNC
+    assert (sync.tls, async_.tls) == (True, True)
+    assert (sync.stack, async_.stack) == ("sync", "async")
+    assert {(c.latency, c.per_key, c.pool, c.clients) for c in (sync, async_)} == {("long", 8, 10, 80)}
+
+
+def test_plan_can_keep_one_thread_limit() -> None:
+    runs = plan(["stage2"], repeats=3, stage2_repeats=3, threads=200)
+    assert len(runs) == 8 * 3
+    assert {c.threads for c, _ in runs} == {200}
+
+
+def test_compare_pairs_each_point_with_its_sync_and_async_combinations() -> None:
+    pairs = rows()
+    assert len(pairs) == 6 + 8
+    for row in pairs:
+        sides = [c for c in (row.sync_40, row.sync_raised, row.async_) if c is not None]
+        assert len({(c.latency, c.per_key, c.pool, c.clients) for c in sides}) == 1
+        assert row.sync_raised is not None and row.sync_raised.threads == 200
+        assert row.async_ is not None and row.async_.stack == "async"
+    assert all(row.sync_40 is not None for row in pairs[:6])
 
 
 # ---- CPU
@@ -337,6 +381,11 @@ def test_an_llm_failure_is_an_answer() -> None:
 def test_rss_passes_up_to_one_gibibyte() -> None:
     assert judge(LONG, _metrics(peak_rss_mb=1024.0)).rss_ok
     assert not judge(LONG, _metrics(peak_rss_mb=1024.5)).rss_ok
+
+
+def test_the_async_time_limit_run_is_judged_by_the_same_rule() -> None:
+    verdict = judge(ASYNC_TIME_LIMIT[0], _metrics(http_504=30.0, work_after_504_max_s=0.0, stack_p95_s=5.0))
+    assert (verdict.back_to_idle_ok, verdict.stack_ok, verdict.passed) == (True, None, True)
 
 
 def test_the_time_limit_run_is_judged_on_work_after_its_504s_only() -> None:

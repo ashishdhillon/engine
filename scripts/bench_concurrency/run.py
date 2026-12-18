@@ -15,6 +15,7 @@ import json
 import os
 import platform
 import signal
+import ssl
 import subprocess
 import sys
 import time
@@ -53,13 +54,13 @@ def _module(name: str, *args: object) -> list[str]:
     return [sys.executable, "-m", f"scripts.bench_concurrency.{name}", *(str(a) for a in args)]
 
 
-def _wait_healthy(url: str, process: subprocess.Popen[bytes]) -> None:
+def _wait_healthy(url: str, process: subprocess.Popen[bytes], context: ssl.SSLContext | None = None) -> None:
     deadline = time.monotonic() + STARTUP_TIMEOUT_S
     while time.monotonic() < deadline:
         if process.poll() is not None:
             raise RuntimeError(f"{url} exited with {process.returncode} before it was healthy")
         try:
-            with urllib.request.urlopen(url, timeout=1) as response:
+            with urllib.request.urlopen(url, timeout=1, context=context) as response:
                 if response.status == 200:  # noqa: PLR2004 - the HTTP status
                     return
         except OSError:
@@ -149,25 +150,49 @@ def _attempt(spec: RunSpec) -> float:
     return drift
 
 
+def tls_files(bench_dir: Path) -> tuple[Path, Path]:
+    """A self-signed certificate for 127.0.0.1 and its key, made once per bench directory."""
+    folder = bench_dir / "tls"
+    cert, key = folder / "cert.pem", folder / "key.pem"
+    if not cert.exists():
+        folder.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(cert),
+             "-days", "7", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"],
+            check=True, capture_output=True,
+        )  # fmt: skip
+    return cert, key
+
+
 def _drive(spec: RunSpec) -> Outcome:
     combo, out = spec.combo, spec.out
     env = {**os.environ, "DURE_DB_URL": (spec.bench_dir / "app_url").read_text(encoding="utf-8").strip()}
     env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
+    stub_tls: list[object] = []
+    stub_context = None
+    scheme = "http"
+    if combo.tls:
+        cert, key = tls_files(spec.bench_dir)
+        stub_tls = ["--tls-cert", cert, "--tls-key", key]
+        stub_context = ssl.create_default_context(cafile=cert)
+        env["SSL_CERT_FILE"] = str(cert)  # both urllib and httpx trust it from here
+        scheme = "https"
+    server_module = "server" if combo.stack == "sync" else "async_path.server"
     with (out / "stub.log").open("wb") as stub_log, (out / "server.log").open("wb") as server_log:
         stub = subprocess.Popen(
             _module("stub_llm", "--port", STUB_PORT, "--profile", combo.latency, "--rate-429", spec.rate_429,
-                    "--seed", spec.repeat, "--log", out / "stub.csv", "--cpu-log", out / "stub_cpu.csv"),
+                    "--seed", spec.repeat, "--log", out / "stub.csv", "--cpu-log", out / "stub_cpu.csv", *stub_tls),
             cwd=REPO, env=env, stdout=stub_log, stderr=subprocess.STDOUT,
         )  # fmt: skip
         server = subprocess.Popen(
-            _module("server", "--port", SERVER_PORT, "--stub-url", f"http://127.0.0.1:{STUB_PORT}/v1",
+            _module(server_module, "--port", SERVER_PORT, "--stub-url", f"{scheme}://127.0.0.1:{STUB_PORT}/v1",
                     "--threads", combo.threads, "--pool", combo.pool, "--per-key", combo.per_key,
                     "--per-org", combo.per_org, "--time-limit", combo.time_limit_s, "--out-dir", out),
             cwd=REPO, env=env, stdout=server_log, stderr=subprocess.STDOUT,
         )  # fmt: skip
         loadgen_exit, drained_at = -1, None
         try:
-            _wait_healthy(f"http://127.0.0.1:{STUB_PORT}/healthz", stub)
+            _wait_healthy(f"{scheme}://127.0.0.1:{STUB_PORT}/healthz", stub, stub_context)
             _wait_healthy(f"http://127.0.0.1:{SERVER_PORT}/healthz", server)
             loadgen_exit = subprocess.run(
                 _module("loadgen", "--url", f"http://127.0.0.1:{SERVER_PORT}/mcp", "--token-file",
@@ -206,13 +231,17 @@ def machine() -> dict[str, str]:
     return {"platform": platform.platform(), "processor": platform.processor(), "python": platform.python_version()}
 
 
-def plan(stages: Sequence[Stage], repeats: int, stage2_repeats: int) -> list[tuple[Combination, int]]:
+def plan(
+    stages: Sequence[Stage], repeats: int, stage2_repeats: int, threads: int | None = None
+) -> list[tuple[Combination, int]]:
     """Stage by stage, in the order given, so each stage's result is complete before the next starts. Within a stage
-    repeat-major, so a drift over the hours spreads over its combinations rather than one."""
+    repeat-major, so a drift over the hours spreads over its combinations rather than one. threads keeps only the
+    combinations at that thread limit."""
     runs: list[tuple[Combination, int]] = []
     for stage in stages:
         stage_repeats = stage2_repeats if stage == "stage2" else repeats
-        runs += [(combo, repeat) for repeat in range(1, stage_repeats + 1) for combo in MATRIX[stage]]
+        combos = [c for c in MATRIX[stage] if threads is None or c.threads == threads]
+        runs += [(combo, repeat) for repeat in range(1, stage_repeats + 1) for combo in combos]
     return runs
 
 
@@ -230,6 +259,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--warmup", type=float, default=Window.warmup_s)
     parser.add_argument("--measure", type=float, default=Window.measure_s)
     parser.add_argument("--rate-429", type=float, default=0.0)
+    parser.add_argument("--threads", type=int, help="matrix: only the combinations at this thread limit")
     args = parser.parse_args(argv)
     window = Window(args.warmup, args.measure)
     if args.command == "one":
@@ -237,7 +267,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     wanted: list[str] = args.stages.split(",")
     stages: list[Stage] = [s for name in wanted for s in STAGES if s == name]
-    runs = plan(stages, args.repeats, args.stage2_repeats or args.repeats)
+    runs = plan(stages, args.repeats, args.stage2_repeats or args.repeats, args.threads)
     for index, (combo, repeat) in enumerate(runs, 1):
         started = time.monotonic()
         out = run_one(RunSpec(args.bench_dir, combo, repeat, window, args.rate_429))

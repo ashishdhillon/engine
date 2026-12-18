@@ -4,7 +4,8 @@
 - The event log records each bench request's phases by request id, with wall-clock times so they can be joined
   with the load generator's and the stub's logs.
 - A sampler thread writes one row per second: OS threads, RSS and CPU time of the process, pool stats, gauges, the
-  anyio thread limiter, event-loop lag and the app role's connections in pg_stat_activity.
+  anyio thread limiter, event-loop lag, the app role's connections in pg_stat_activity, and the loop hooks' counts
+  of worker-thread hand-offs and slow callbacks (loop_hooks.py).
 - ProbeApp wraps the whole ASGI app: it sets anyio's thread limit, runs the loop-lag probe for the server's
   lifetime, and logs each request's arrival and response status.
 
@@ -24,6 +25,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Protocol
 
 import anyio
 import anyio.to_thread
@@ -31,8 +33,8 @@ import psycopg
 from starlette.datastructures import Headers
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from dure_mem.infra.postgres.pool import Pool
 from scripts.bench_concurrency.cpu import cpu_times
+from scripts.bench_concurrency.loop_hooks import LoopHooks
 
 SAMPLE_INTERVAL_S = 1.0
 LAG_INTERVAL_S = 0.05
@@ -59,6 +61,10 @@ SAMPLE_COLUMNS = (
     "pg_total",
     "cpu_user_s",
     "cpu_sys_s",
+    "to_thread_calls",
+    "executor_calls",
+    "slow_callbacks",
+    "slowest_callback_ms",
 )
 
 # The bench request id of the HTTP request being served, for code that runs in its worker threads.
@@ -136,11 +142,18 @@ _PG_ACTIVITY = """SELECT count(*) FILTER (WHERE state = 'active'),
                    WHERE usename = current_user AND datname = current_database() AND pid <> pg_backend_pid()"""
 
 
+class PoolStats(Protocol):
+    """psycopg_pool's sync and async pools both report their stats this way."""
+
+    def get_stats(self) -> dict[str, int]: ...
+
+
 @dataclass
 class Probes:
     out_dir: Path
     db_url: str
-    pool: Pool
+    pool: PoolStats
+    hooks: LoopHooks = field(default_factory=LoopHooks)
     slots_waiting: Gauge = field(default_factory=Gauge)
     slots_holding: Gauge = field(default_factory=Gauge)
     tools_running: Gauge = field(default_factory=Gauge)
@@ -204,6 +217,10 @@ class Probes:
             pg_idle_in_tx,
             pg_total,
             *(f"{seconds:.4f}" for seconds in cpu_times()),
+            self.hooks.to_thread_calls,
+            self.hooks.executor_calls,
+            self.hooks.slow_callbacks,
+            f"{self.hooks.slowest_callback_s * 1000:.1f}",
         )
 
     async def probe_loop(self) -> None:
@@ -220,10 +237,12 @@ class Probes:
 class ProbeApp:
     """The outermost ASGI layer of the bench server."""
 
-    def __init__(self, app: ASGIApp, probes: Probes, thread_limit: int) -> None:
+    def __init__(self, app: ASGIApp, probes: Probes, thread_limit: int, hooks: LoopHooks) -> None:
+        """hooks: installed already; the sampler reports its counters."""
         self.app = app
         self.probes = probes
         self.thread_limit = thread_limit
+        probes.hooks = hooks
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "lifespan":

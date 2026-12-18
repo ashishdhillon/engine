@@ -28,7 +28,7 @@ from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Annotated, override
+from typing import Annotated, Any, override
 
 import psycopg
 import uvicorn
@@ -55,6 +55,7 @@ from dure_mem.infra.upstage.transport import HttpResponse, Transport, urllib_tra
 from dure_mem.ports.audit import EntryRejection
 from dure_mem.ports.ledger import LedgerRow
 from dure_mem.ports.tokens import TokenRecord
+from scripts.bench_concurrency.loop_hooks import LoopHooks
 from scripts.bench_concurrency.probes import REQUEST_ID, ProbeApp, Probes
 from scripts.bench_concurrency.time_limit import RequestTimeLimitMiddleware
 
@@ -67,7 +68,7 @@ LIST_LIMIT = 20
 # Seeded revision ids run from 1 to about this; a point read outside the caller's scope still runs its query.
 SEEDED_ROWS = 10_000
 
-_FIND_TOKEN = sql.SQL(
+FIND_TOKEN = sql.SQL(
     """SELECT t.token_id, t.org_id, t.principal_id, t.kind, t.scopes, t.expires_at, t.revoked_at,
               t.last_used_at, t.created_by, t.created_at, p.team_id, p.role
          FROM api_tokens t
@@ -75,7 +76,7 @@ _FIND_TOKEN = sql.SQL(
         WHERE t.token_hash = %(token_hash)s"""
 )
 
-_INSERT_LEDGER = sql.SQL(
+INSERT_LEDGER = sql.SQL(
     """INSERT INTO llm_usage_ledger (org_id, scope_type, owner_id, record_id, model, purpose, input_tokens,
                                      output_tokens, cached_tokens, estimated_usd, usd_is_estimate, price_table_id,
                                      prompt_hmac)
@@ -83,6 +84,22 @@ _INSERT_LEDGER = sql.SQL(
                %(output_tokens)s, %(cached_tokens)s, %(estimated_usd)s, %(usd_is_estimate)s, %(price_table_id)s,
                %(prompt_hmac)s)"""
 )
+
+
+def token_record(row: Mapping[str, Any]) -> TokenRecord:  # pyright: ignore[reportExplicitAny] - a driver row
+    """The token of a FIND_TOKEN row."""
+    return TokenRecord(
+        token_id=row["token_id"],
+        org_id=row["org_id"],
+        principal_id=row["principal_id"],
+        kind=row["kind"],
+        scopes=parse_scopes(row["scopes"]),
+        expires_at=row["expires_at"],
+        revoked_at=row["revoked_at"],
+        last_used_at=row["last_used_at"],
+        created_by=row["created_by"],
+        created_at=row["created_at"],
+    )
 
 
 class OneQueryTokenStore:
@@ -96,7 +113,7 @@ class OneQueryTokenStore:
 
     def find_token(self, token_hash: bytes) -> TokenRecord | None:
         with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-            row = cur.execute(_FIND_TOKEN, {"token_hash": token_hash}).fetchone()
+            row = cur.execute(FIND_TOKEN, {"token_hash": token_hash}).fetchone()
         if row is None:
             return None
         self._last_principal.value = (
@@ -104,18 +121,7 @@ class OneQueryTokenStore:
             if row["team_id"] is None
             else (row["org_id"], PrincipalRecord(row["principal_id"], row["team_id"], row["role"]))
         )
-        return TokenRecord(
-            token_id=row["token_id"],
-            org_id=row["org_id"],
-            principal_id=row["principal_id"],
-            kind=row["kind"],
-            scopes=parse_scopes(row["scopes"]),
-            expires_at=row["expires_at"],
-            revoked_at=row["revoked_at"],
-            last_used_at=row["last_used_at"],
-            created_by=row["created_by"],
-            created_at=row["created_at"],
-        )
+        return token_record(row)
 
     def find_principal(self, org_id: str, principal_id: str) -> PrincipalRecord | None:
         last: tuple[str, PrincipalRecord] | None = getattr(self._last_principal, "value", None)
@@ -216,7 +222,7 @@ class BenchLedgerSink:
             raise RuntimeError("ledger row written outside a bench call")
         with self._store.write_tx(call.caller) as uow:
             # The bench reaches the session directly: main's unit of work has no ledger repository yet.
-            uow._session.fetch(_INSERT_LEDGER, vars(row))  # pyright: ignore[reportPrivateUsage]
+            uow._session.fetch(INSERT_LEDGER, vars(row))  # pyright: ignore[reportPrivateUsage]
         self._probes.events.mark(call.request_id, "ledger_end")
 
 
@@ -298,8 +304,9 @@ def build_app(pool: Pool, pool_settings: PoolSettings, options: BenchOptions, pr
     return app
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="bench-server", description=__doc__)
+def bench_parser(prog: str, description: str | None) -> argparse.ArgumentParser:
+    """The options of both bench servers, sync and async."""
+    parser = argparse.ArgumentParser(prog=prog, description=description)
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--stub-url", required=True)
     parser.add_argument("--threads", type=int, required=True, help="anyio's default thread limiter total_tokens")
@@ -312,7 +319,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    args = bench_parser("bench-server", __doc__).parse_args(argv)
     logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     db = DbSettings.from_env()
     pool_settings = PoolSettings(max_size=args.pool)
@@ -322,7 +329,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             verify_db_role(conn)
         options = BenchOptions(args.stub_url, args.per_key, args.per_org or args.per_key, args.time_limit)
         probes = Probes(out_dir=args.out_dir, db_url=db.app.text, pool=pool)
-        app = ProbeApp(build_app(pool, pool_settings, options, probes), probes, thread_limit=args.threads)
+        hooks = LoopHooks()
+        hooks.install()
+        app = ProbeApp(build_app(pool, pool_settings, options, probes), probes, thread_limit=args.threads, hooks=hooks)
         # The same uvicorn options as dure-serve: one process, the app object, no access log or proxy headers.
         uvicorn.run(
             app,
