@@ -13,7 +13,7 @@ from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import IssuedToken, Role, Scope, TokenKind
 from dure_mem.errors import ErrorCode
 from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRejection
-from dure_mem.ports.tokens import TokenRecord
+from dure_mem.ports.tokens import TokenMatch, TokenRecord
 
 READ_ONLY: frozenset[Scope] = frozenset({"memory:read"})
 
@@ -27,11 +27,11 @@ class MemoryTokenStore:
         self._tokens: dict[bytes, TokenRecord] = {}
         self._principals: dict[tuple[str, str], PrincipalRecord] = {}
 
-    def find_token(self, token_hash: bytes) -> TokenRecord | None:
-        return self._tokens.get(token_hash)
-
-    def find_principal(self, org_id: str, principal_id: str) -> PrincipalRecord | None:
-        return self._principals.get((org_id, principal_id))
+    def find_token(self, token_hash: bytes) -> TokenMatch | None:
+        token = self._tokens.get(token_hash)
+        if token is None:
+            return None
+        return TokenMatch(token, self._principals.get((token.org_id, token.principal_id)))
 
     def add_principal(self, org_id: str, principal: PrincipalRecord) -> None:
         self._principals[(org_id, principal.principal_id)] = principal

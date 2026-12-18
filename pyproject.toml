@@ -15,10 +15,12 @@ dependencies = [
     "mcp>=2.3,<3",
     "psycopg-pool>=3.2",
     "psycopg[binary]>=3.2",
+    "uvicorn>=0.30",
 ]
 
 [project.scripts]
 dure = "dure_mem.adapters.cli:main"
+dure-serve = "dure_mem.adapters.mcp.server:main"
 
 [dependency-groups]
 dev = [

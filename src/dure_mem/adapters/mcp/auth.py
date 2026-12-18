@@ -51,15 +51,16 @@ class TokenVerifier:
         Revocation and expiry are read from the store on every request, so a revoked token fails from the next
         request on.
         """
-        row = self.store.find_token(IssuedToken.digest_of(self._bearer_token(authorization)))
-        if row is None:
+        match = self.store.find_token(IssuedToken.digest_of(self._bearer_token(authorization)))
+        if match is None:
             raise AuthFailure("TOKEN_INVALID")
+        row = match.token
         if row.revoked_at is not None:
             raise AuthFailure("TOKEN_REVOKED", row.token_id)
         # Expiry counts as an invalid token. An expiry with no time zone cannot be compared, so it fails closed.
         if row.expires_at is not None and (row.expires_at.tzinfo is None or row.expires_at <= self.clock()):
             raise AuthFailure("TOKEN_INVALID", row.token_id)
-        principal = self.store.find_principal(row.org_id, row.principal_id)
+        principal = match.principal
         if principal is None:  # the api_tokens -> principals foreign key should make this impossible
             raise AuthFailure("TOKEN_INVALID", row.token_id)
         return CallerPrincipal(

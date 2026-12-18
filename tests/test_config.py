@@ -308,7 +308,7 @@ def test_llm_settings_refuse_a_key_concurrency_limit_below_one(limit: int) -> No
         _ = LlmSettings(api_key="test-key", budget_usd=None, max_concurrent_per_key=limit)
 
 
-SERVER_ENV = ("DURE_ALLOWED_HOSTS", "DURE_ALLOWED_ORIGINS", "DURE_MAX_REQUEST_BODY_BYTES", "DURE_REQUEST_TIME_LIMIT_S")
+SERVER_ENV = ("DURE_PORT", "DURE_ALLOWED_HOSTS", "DURE_ALLOWED_ORIGINS", "DURE_MAX_REQUEST_BODY_BYTES", "DURE_REQUEST_TIME_LIMIT_S")
 
 
 @pytest.fixture
@@ -324,12 +324,13 @@ def deployed_env(server_env: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     server_env.setenv("DURE_ALLOWED_ORIGINS", "https://mem.example.com")
     server_env.setenv("DURE_MAX_REQUEST_BODY_BYTES", "1048576")
     server_env.setenv("DURE_REQUEST_TIME_LIMIT_S", "30")
+    server_env.setenv("DURE_PORT", "8100")
     return server_env
 
 
 def test_server_settings_default_to_loopback_no_deployment_host_4_mib_and_120_seconds() -> None:
     settings = ServerSettings()
-    assert (settings.host, settings.allowed_hosts, settings.allowed_origins) == ("127.0.0.1", (), ())
+    assert (settings.host, settings.port, settings.allowed_hosts, settings.allowed_origins) == ("127.0.0.1", 8000, (), ())
     assert (settings.max_request_body_bytes, settings.request_time_limit_s) == (4_194_304, 120.0)
 
 
@@ -354,6 +355,16 @@ def test_server_from_env_reads_the_deployment_origins(deployed_env: pytest.Monke
 def test_server_from_env_reads_the_request_limits(deployed_env: pytest.MonkeyPatch) -> None:
     settings = ServerSettings.from_env()
     assert (settings.max_request_body_bytes, settings.request_time_limit_s) == (1_048_576, 30.0)
+
+
+def test_server_from_env_reads_the_port(deployed_env: pytest.MonkeyPatch) -> None:
+    assert ServerSettings.from_env().port == 8100
+
+
+@pytest.mark.parametrize("port", [0, 65536])
+def test_server_settings_refuse_a_port_outside_1_to_65535(port: int) -> None:
+    with pytest.raises(ValueError, match="DURE_PORT"):
+        _ = ServerSettings(port=port)
 
 
 def test_server_from_env_keeps_the_loopback_bind_on_a_deployment(deployed_env: pytest.MonkeyPatch) -> None:

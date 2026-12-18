@@ -210,10 +210,13 @@ def _is_loopback_spelling(host: str) -> bool:
         return False
 
 
+PORT_ENV = "DURE_PORT"
 ALLOWED_HOSTS_ENV = "DURE_ALLOWED_HOSTS"
 ALLOWED_ORIGINS_ENV = "DURE_ALLOWED_ORIGINS"
 MAX_REQUEST_BODY_ENV = "DURE_MAX_REQUEST_BODY_BYTES"
 REQUEST_TIME_LIMIT_ENV = "DURE_REQUEST_TIME_LIMIT_S"
+
+_MAX_PORT = 65535
 
 # A Host header value as a proxy forwards it: a lowercase name, IPv4 address or bracketed IPv6 address, with an
 # optional port. ":*" is the SDK's pattern for any port. Proxies such as nginx lowercase $host, and the SDK compares
@@ -232,8 +235,8 @@ class ServerSettings:
     Only for exactly "127.0.0.1", "localhost" or "::1" does it accept only loopback Host headers (DNS
     rebinding protection); for any other value it does no Host check. So an empty host, or another spelling of
     loopback (LOCALHOST, [::1], 127.0.0.2), is refused: each would turn the check off without looking like it.
-    This package has no command that starts a server; whatever starts one binds to the same host. from_env does
-    not read it: a team deployment keeps the loopback bind and is reached through a TLS reverse proxy.
+    dure-serve binds to it. from_env does not read it: a team deployment keeps the loopback bind and is reached
+    through a TLS reverse proxy. port is the TCP port dure-serve listens on.
 
     allowed_hosts and allowed_origins: the Host and Origin header values the proxy forwards, such as
     "mem.example.com" and "https://mem.example.com". When set, the MCP route accepts only these, in place of the
@@ -245,6 +248,7 @@ class ServerSettings:
     """
 
     host: str = "127.0.0.1"
+    port: int = 8000
     allowed_hosts: tuple[str, ...] = ()
     allowed_origins: tuple[str, ...] = ()
     max_request_body_bytes: int = 4 * 1024 * 1024  # the MCP SDK's own default
@@ -258,7 +262,10 @@ class ServerSettings:
                 f"ServerSettings.host {self.host!r} is a loopback address but not one of {LOOPBACK_HOSTS}, "
                 "so the MCP app would not check the Host header"
             )
-        problems = [
+        problems: list[str] = []
+        if not 1 <= self.port <= _MAX_PORT:
+            problems.append(f"{PORT_ENV} must be between 1 and {_MAX_PORT}, got {self.port}")
+        problems += [
             f"{ALLOWED_HOSTS_ENV} entry {host!r} is not a lowercase host name or address with an optional port"
             for host in self.allowed_hosts
             if _ALLOWED_HOST.fullmatch(host) is None
@@ -283,6 +290,7 @@ class ServerSettings:
         """Unset and empty both mean "not set" and keep the default."""
         defaults = cls()
         return cls(
+            port=_env_number(PORT_ENV, int, defaults.port),
             allowed_hosts=_env_list(ALLOWED_HOSTS_ENV),
             allowed_origins=_env_list(ALLOWED_ORIGINS_ENV),
             max_request_body_bytes=_env_number(MAX_REQUEST_BODY_ENV, int, defaults.max_request_body_bytes),

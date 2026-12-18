@@ -30,10 +30,8 @@ from dure_mem.domain.tokens import (
     IssuedToken,
     Role,
     Scope,
-    ScopeError,
     TokenKind,
     grant_scopes,
-    parse_scopes,
 )
 from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.ports.tokens import TokenRecord
@@ -84,17 +82,12 @@ class TokenListing:
         created_by: str,
         created_at: datetime,
     ) -> TokenListing:
-        try:
-            parsed = parse_scopes(scopes)
-        except ScopeError as e:
-            # Still refused as a whole, but the message names the row, so the operator can revoke it by id.
-            raise ScopeError(f"token {token_id} has {e}") from None
-        record = TokenRecord(
+        record = TokenRecord.from_row(
             token_id=token_id,
             org_id=org_id,
             principal_id=principal_id,
             kind=kind,
-            scopes=parsed,
+            scopes=scopes,
             expires_at=expires_at,
             revoked_at=revoked_at,
             last_used_at=last_used_at,

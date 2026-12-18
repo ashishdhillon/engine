@@ -1,13 +1,14 @@
-"""Repositories. Every query applies the caller's scope filter and takes the request's pinned release id,
-both as bind parameters."""
+"""Repositories. Every read applies the caller's scope filter and takes the request's pinned release id, both
+as bind parameters. Every write names the caller's own org and principal, taken from the session."""
 
 from __future__ import annotations
 
 from psycopg import sql
 
 from dure_mem.domain.models import KnowledgeRevision, ScopeRef
-from dure_mem.errors import StoreError
+from dure_mem.errors import ErrorCode, StoreError
 from dure_mem.infra.postgres.session import Query, Row, Session
+from dure_mem.ports.audit import ENTRY_TARGET_ID, ENTRY_TARGET_KIND, EntryRejection
 
 # The SQL form of domain.access.can_see_scope. It is written apart from that function on purpose:
 # tests/test_access_contract.py compares the two for every caller and scope.
@@ -104,3 +105,32 @@ class PgKnowledge:
                     return _revision(row)
                 case _:
                     return None
+
+
+_AUDIT_INSERT = sql.SQL(
+    """INSERT INTO decision_audit_log
+         (org_id, actor_principal_id, actor_role, tool, target_kind, target_id, result, error_code)
+       VALUES (%(org)s, %(principal)s, %(role)s, %(tool)s, %(target_kind)s, %(target_id)s, %(result)s, %(error_code)s)"""
+)
+
+
+class PgAuditLog:
+    """Appends to decision_audit_log as the session's caller; the only code that writes it."""
+
+    def __init__(self, session: Session) -> None:
+        self._session: Session = session
+
+    def add_entry_rejection(self, tool: str, result: EntryRejection, error_code: ErrorCode) -> None:
+        with self._session.guarded():
+            caller = self._session.caller
+            params = {
+                "org": caller.org_id,
+                "principal": caller.principal_id,
+                "role": caller.role,
+                "tool": tool,
+                "target_kind": ENTRY_TARGET_KIND,
+                "target_id": ENTRY_TARGET_ID,
+                "result": result,
+                "error_code": error_code,
+            }
+            _ = self._session.fetch(_AUDIT_INSERT, params)

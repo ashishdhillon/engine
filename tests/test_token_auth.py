@@ -20,9 +20,8 @@ from dure_mem.adapters.mcp.auth import MAX_TOKEN_LENGTH, AuthFailure, caller_of
 from dure_mem.adapters.mcp.entry import DureMCPServer
 from dure_mem.adapters.mcp.server import create_app
 from dure_mem.domain.models import CallerPrincipal
-from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import IssuedToken
-from dure_mem.ports.tokens import TokenRecord
+from dure_mem.ports.tokens import TokenMatch
 from tests.auth_world import NOW, MemoryAudit, MemoryTokenStore, World
 from tests.untyped import untyped_caller
 
@@ -41,9 +40,9 @@ def test_valid_token_gives_identity_from_the_token_row_and_the_principals_regist
 
 def test_store_keys_tokens_by_their_digest_only(world: World):
     token = world.issue()
-    row = world.store.find_token(IssuedToken.digest_of(token))
-    assert row is not None
-    assert token not in repr(row)
+    match = world.store.find_token(IssuedToken.digest_of(token))
+    assert match is not None
+    assert token not in repr(match)
 
 
 def test_an_issued_token_keeps_its_plaintext_out_of_its_repr():
@@ -105,12 +104,10 @@ class CountingStore:
         self.inner: MemoryTokenStore = inner
         self.lookups: int = 0
 
-    def find_token(self, token_hash: bytes) -> TokenRecord | None:
+    def find_token(self, token_hash: bytes) -> TokenMatch | None:
         self.lookups += 1
         return self.inner.find_token(token_hash)
 
-    def find_principal(self, org_id: str, principal_id: str) -> PrincipalRecord | None:
-        return self.inner.find_principal(org_id, principal_id)
 
 
 def test_an_overlong_token_is_refused_before_the_store_is_asked(world: World):
@@ -224,11 +221,9 @@ def test_the_security_log_never_holds_token_text(world: World, caplog: pytest.Lo
 
 
 class BrokenStore:
-    def find_token(self, token_hash: bytes) -> TokenRecord | None:
+    def find_token(self, token_hash: bytes) -> TokenMatch | None:
         raise RuntimeError('connection to server at "db.internal" failed')
 
-    def find_principal(self, org_id: str, principal_id: str) -> PrincipalRecord | None:
-        raise AssertionError("not reached")
 
 
 def test_a_failing_token_store_is_a_generic_500_and_a_security_log_entry(
@@ -269,13 +264,11 @@ class SlowStore:
         self.entered: threading.Event = threading.Event()
         self.release: threading.Event = threading.Event()
 
-    def find_token(self, token_hash: bytes) -> TokenRecord | None:
+    def find_token(self, token_hash: bytes) -> TokenMatch | None:
         self.entered.set()
         _ = self.release.wait(3)
         return self.inner.find_token(token_hash)
 
-    def find_principal(self, org_id: str, principal_id: str) -> PrincipalRecord | None:
-        return self.inner.find_principal(org_id, principal_id)
 
 
 def test_a_slow_token_store_does_not_hold_up_other_requests(world: World):

@@ -201,6 +201,7 @@ def test_a_unit_of_work_offers_no_way_to_end_its_transaction(store: PgStore) -> 
 
     assert public == [
         "admin_review",
+        "audit",
         "caller",
         "commit_release_lock",
         "internal_capability",

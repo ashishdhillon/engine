@@ -90,7 +90,18 @@ REGISTRY: tuple[Entry, ...] = (
             "The startup check that the runtime role holds no more power than the app needs. It reads"
             " privilege catalogs only, never rows of any org."
         ),
-        allowed_callers=frozenset(),
-        tests=("tests/test_db_role.py",),
+        allowed_callers=frozenset({"adapters/mcp/server.py"}),
+        tests=("tests/test_db_role.py", "tests/test_serve.py"),
+    ),
+    Entry(
+        path="infra/postgres/token_store.py",
+        allows=frozenset({"raw_sql"}),
+        reason=(
+            "Token verification, which runs before a request has a caller and so cannot be a unit of work bound"
+            " to one. It reads the api_tokens row whose digest the bearer token gives and the principals row it"
+            " names, in one statement, with the app role; it writes nothing."
+        ),
+        allowed_callers=frozenset({"adapters/mcp/server.py"}),
+        tests=("tests/test_pg_auth_store.py", "tests/test_serve.py"),
     ),
 )

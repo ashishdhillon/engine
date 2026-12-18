@@ -27,6 +27,8 @@ The engine reads these from the environment. An empty variable counts as unset.
 
 | Variable | Default | On a team deployment |
 |---|---|---|
+| `DURE_DB_URL` | required | The `dure_app` role's connection string. `dure-serve` refuses to start with any other role. |
+| `DURE_PORT` | `8000` | The loopback port the proxy forwards to. |
 | `DURE_ALLOWED_HOSTS` | unset: only loopback `Host` headers are accepted | The name the proxy forwards as `Host`, for example `mem.example.com`. Lowercase, no scheme, comma-separated if there are several. Once set, only these are accepted; any other `Host` gets 421. |
 | `DURE_ALLOWED_ORIGINS` | unset | `https://mem.example.com`. Only `https://` origins are accepted. A request with another `Origin` header gets 403; a request without one, as MCP clients outside a browser send it, is not checked for it. Needs `DURE_ALLOWED_HOSTS`. |
 | `DURE_MAX_REQUEST_BODY_BYTES` | `4194304` (4 MiB) | Keep `client_max_body_size` in the proxy the same. Above it: 413. |
@@ -43,8 +45,14 @@ stays committed.
 
 ## The engine
 
-Start the engine on the shared host so it listens on `127.0.0.1:8000`, with the settings above and `DURE_DB_URL`.
-Run one process. Keep restarts with the host's service manager, for example systemd:
+`dure-serve` starts the engine: one process, bound to `127.0.0.1` on `DURE_PORT`. Before it serves, it checks
+that `DURE_DB_URL` connects as the restricted `dure_app` role and stops with exit status 2 otherwise, or when a
+setting is missing or invalid. It reads the bind address from no setting, so a deployment cannot open it to the
+network by mistake.
+
+It runs a single process on purpose, with no worker option. The LLM cost budget and the per-key concurrency limit
+are kept in process memory, so a second process would double both, and each process would open its own database
+pool. Restarting it is the host's job, for example with systemd:
 
 ```ini
 # /etc/systemd/system/dure-mem.service
@@ -55,7 +63,7 @@ After=network-online.target
 [Service]
 User=dure
 EnvironmentFile=/etc/dure-mem/env
-ExecStart=/opt/dure-mem/.venv/bin/dure serve
+ExecStart=/opt/dure-mem/.venv/bin/dure-serve
 Restart=on-failure
 RestartSec=5
 
@@ -63,8 +71,13 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
-`/etc/dure-mem/env` holds `DURE_DB_URL` (the `dure_app` role's connection string, with its password) and the
-settings above. Make it readable by the service user only (`chmod 600`), and keep it out of version control.
+`/etc/dure-mem/env` holds `DURE_DB_URL`, with the `dure_app` password, and the settings above. Make it readable by
+the service user only (`chmod 600`), and keep it out of version control. It must not hold `DURE_MIGRATOR_DB_URL`:
+the serving process never needs the migration role. In a container, a restart policy such as `restart:
+unless-stopped` does the same job.
+
+`dure-serve` does not write an access log; the proxy keeps one. It does not trust `X-Forwarded-*` headers either:
+identity comes from the token, and the proxy does not send them.
 
 ## The proxy
 
@@ -98,7 +111,7 @@ Run these from a machine outside the host, with a valid token in `$TOKEN`:
 | A foreign origin is refused | the same with `-H 'Origin: https://evil.example'` | `403` |
 | A query string is refused | `curl -s -o /dev/null -w '%{http_code}' -X POST 'https://mem.example.com/mcp?x=1'` | `400` |
 | Other paths are closed | `curl -s -o /dev/null -w '%{http_code}' https://mem.example.com/docs` | `404` |
-| No token in the logs | `grep -c "$TOKEN" /var/log/nginx/dure-mem.*.log` and the same over `journalctl -u dure-mem` | `0` |
+| No token in the logs | `grep -c "$TOKEN" /var/log/nginx/dure-mem.*.log` and `journalctl -u dure-mem \| grep -c "$TOKEN"` | `0` |
 
 The `initialize` request:
 
@@ -120,8 +133,9 @@ Run the token check in a shell whose history is off (`set +o history` in bash), 
   reaches the engine, so an engine failure does not log one. One case remains: a body above `client_max_body_size` is
   refused before that rule runs, so an oversized request with a token in its URL has the token logged. The engine never
   reads a token from the URL; tell clients to send it only in the `Authorization` header.
-- **The engine**: authentication failures go to the `dure_mem.security` log with a reason code and a token id, never
-  the token. The engine does not write an access log of its own; the proxy keeps one.
+- **The engine**: `dure-serve` logs to standard error, which systemd keeps in the journal. Authentication failures go
+  to the `dure_mem.security` log with a reason code and a token id, never the token. The engine does not write an
+  access log of its own; the proxy keeps one.
 
 ## Issuing and handing over tokens
 
