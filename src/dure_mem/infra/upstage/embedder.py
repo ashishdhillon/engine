@@ -1,7 +1,7 @@
 """Solar Embedding 2 behind EmbedderPort.
 
-SolarEmbedder sends the texts to the embeddings endpoint in batches of at most settings.batch_size. Each request is one
-paid call, run like a SolarLlm call: it takes the concurrency slots, reserves the budget, sends through
+SolarEmbedder sends the texts in NFC, the form embed_text_hmac hashes, to the embeddings endpoint in batches of at most
+settings.batch_size inputs and EMBED_MAX_REQUEST_TOKENS tokens. Each request is one paid call, run like a SolarLlm call: it takes the concurrency slots, reserves the budget, sends through
 transport.send, charges what the outcome may have cost, and writes one ledger row with purpose "embed" once the slots
 are released. The budget and the slots are passed in, so the LLM and the embedder on one API key count against one
 cap and one per-key limit.
@@ -16,13 +16,14 @@ import json
 import logging
 import math
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import cast
 
-from dure_mem.config import EmbedSettings
+from dure_mem.config import EMBED_MAX_REQUEST_TOKENS, EmbedSettings
 from dure_mem.domain.models import ScopeRef
+from dure_mem.domain.text_norm import nfc
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage.ledger_write import PendingRow, ledger_after
 from dure_mem.infra.upstage.model_ids import ModelIdWarnings
@@ -195,12 +196,16 @@ class SolarEmbedder:
     def embed_passages(
         self, texts: Sequence[str], *, scope: ScopeRef, record_id: int | None = None
     ) -> tuple[list[Vector], EmbedCallMeta]:
+        if isinstance(texts, str):
+            # A str is a sequence of its characters, and each one would be sent and paid for as an input.
+            raise TypeError("texts must be a sequence of texts, not one string")
+        # Every text is normalized before the first request, so a bad one raises before any batch is paid for.
+        sent = [nfc(text) for text in texts]
         vectors: list[Vector] = []
         metas: list[EmbedCallMeta] = []
-        size = self._settings.batch_size
-        for start in range(0, len(texts), size):
-            batch, meta = self._call(self.passage_model, texts[start : start + size], scope, record_id)
-            vectors.extend(batch)
+        for batch in self._batches(sent):
+            batch_vectors, meta = self._call(self.passage_model, batch, scope, record_id)
+            vectors.extend(batch_vectors)
             metas.append(meta)
         if not metas:
             return [], EmbedCallMeta(self.passage_model, 0, 0.0)
@@ -210,8 +215,26 @@ class SolarEmbedder:
         )
 
     def embed_query(self, text: str, *, scope: ScopeRef) -> tuple[Vector, EmbedCallMeta]:
-        (vector,), meta = self._call(self.query_model, [text], scope, None)
+        (vector,), meta = self._call(self.query_model, [nfc(text)], scope, None)
         return vector, meta
+
+    def _batches(self, texts: list[str]) -> Iterator[list[str]]:
+        """texts in order, cut into requests within both of the provider's limits.
+
+        Tokens are counted as one per character, the estimate the budget reserves by. It is not a bound, so a request
+        close to the limit can still be refused, and a single text over the limit is sent alone for the provider to
+        refuse.
+        """
+        batch: list[str] = []
+        tokens = 0
+        for text in texts:
+            if batch and (len(batch) == self._settings.batch_size or tokens + len(text) > EMBED_MAX_REQUEST_TOKENS):
+                yield batch
+                batch, tokens = [], 0
+            batch.append(text)
+            tokens += len(text)
+        if batch:
+            yield batch
 
     def _call(
         self, model: str, texts: Sequence[str], scope: ScopeRef, record_id: int | None

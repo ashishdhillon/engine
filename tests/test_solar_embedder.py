@@ -14,8 +14,9 @@ from typing import cast
 
 import pytest
 
-from dure_mem.config import EmbedSettings, LlmSettings
+from dure_mem.config import EMBED_MAX_REQUEST_TOKENS, EmbedSettings, LlmSettings
 from dure_mem.domain.models import ScopeRef
+from dure_mem.domain.text_norm import SurrogateError, embed_text_hmac
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.hash_embedder import HashEmbedder, hash_vector
 from dure_mem.infra.upstage.embedder import SolarEmbedder
@@ -159,6 +160,18 @@ def test_a_query_gives_one_valid_vector(port: EmbedderPort):
     assert is_valid(vector)
 
 
+def test_a_bare_string_as_passages_is_refused(port: EmbedderPort):
+    with pytest.raises(TypeError, match="not one string"):
+        port.embed_passages("hello", scope=SCOPE)
+
+
+def test_a_text_with_an_unpaired_surrogate_raises_surrogate_error(port: EmbedderPort):
+    with pytest.raises(SurrogateError):
+        port.embed_query("private note \ud83d", scope=SCOPE)
+    with pytest.raises(SurrogateError):
+        port.embed_passages(["text 0", "private note \ud83d"], scope=SCOPE)
+
+
 def test_every_vector_column_in_the_schema_has_the_port_width():
     widths = {
         int(n)
@@ -239,6 +252,40 @@ def test_the_batch_size_setting_is_followed():
     solar, _, _ = embedder(script, batch_size=2)
     solar.embed_passages([f"text {i}" for i in range(5)], scope=SCOPE)
     assert [len(inputs(s.body)) for s in script.sent] == [2, 2, 1]
+
+
+def test_more_tokens_than_one_request_allows_are_sent_in_batches():
+    def text(i: int, length: int) -> str:
+        return f"{'x' * (length - 2)} {i}"
+
+    script = Script(echo, echo, echo, echo)
+    solar, _, _ = embedder(script)
+    half = EMBED_MAX_REQUEST_TOKENS // 2
+    vectors, _ = solar.embed_passages([text(0, half), text(1, half), text(2, half + 1), text(3, half)], scope=SCOPE)
+    # One token per character: two halves fill a request exactly, and one more character starts the next.
+    assert [len(inputs(s.body)) for s in script.sent] == [2, 1, 1]
+    assert vectors == [tuple(unit(i)) for i in range(4)]
+
+
+def test_texts_are_sent_in_nfc_so_the_bytes_sent_are_the_bytes_the_cache_key_hashes():
+    composed, decomposed = "배포 0", "\u1107\u1162\u1111\u1169 0"
+    assert embed_text_hmac(b"k", composed) == embed_text_hmac(b"k", decomposed)
+    script = Script(echo, echo, echo)
+    solar, _, _ = embedder(script)
+    solar.embed_passages([composed], scope=SCOPE)
+    solar.embed_passages([decomposed], scope=SCOPE)
+    solar.embed_query(decomposed, scope=SCOPE)
+    assert [inputs(s.body) for s in script.sent] == [[composed]] * 3
+    assert script.sent[0].raw == script.sent[1].raw
+
+
+def test_a_surrogate_in_a_later_text_fails_before_any_batch_is_sent():
+    script = Script(echo)
+    solar, rows, _ = embedder(script, batch_size=1)
+    with pytest.raises(SurrogateError) as e:
+        solar.embed_passages(["text 0", "private note \ud83d"], scope=SCOPE)
+    assert "private" not in repr(e.value.args)
+    assert (script.sent, rows) == ([], [])
 
 
 # Solar: answers

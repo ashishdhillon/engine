@@ -53,6 +53,9 @@ class HashEmbedder:
     def embed_passages(
         self, texts: Sequence[str], *, scope: ScopeRef, record_id: int | None = None
     ) -> tuple[list[Vector], EmbedCallMeta]:
+        if isinstance(texts, str):
+            # The same refusal as SolarEmbedder, so a test on the fake finds the mistake too.
+            raise TypeError("texts must be a sequence of texts, not one string")
         self.calls.append(("passages", len(texts)))
         self._fail_if_set()
         return [hash_vector(t) for t in texts], EmbedCallMeta(HASH_MODEL, 0, 0.0)

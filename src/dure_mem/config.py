@@ -285,6 +285,8 @@ class LlmSettings:
 
 # The provider takes at most this many inputs in one embeddings request.
 EMBED_MAX_BATCH = 100
+# The provider takes at most this many tokens, summed over the inputs, in one embeddings request.
+EMBED_MAX_REQUEST_TOKENS = 204_800
 
 
 @dataclass(frozen=True)
