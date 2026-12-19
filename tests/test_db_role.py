@@ -12,6 +12,7 @@ from psycopg import errors, sql
 from psycopg.abc import Query
 
 from dure_mem.errors import DbRoleError
+from dure_mem.infra.postgres import role_check
 from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.migrate import apply_migrations
 from dure_mem.infra.postgres.role_check import verify_db_role
@@ -194,6 +195,20 @@ def test_verify_db_role_stops_an_extra_privilege(fresh_db: DbUnderTest, grant: L
     with psycopg.connect(fresh_db.app_url) as conn, pytest.raises(DbRoleError) as caught:
         verify_db_role(conn)
     assert problem in caught.value.problems
+
+
+def test_verify_db_role_stops_a_server_older_than_the_minimum(
+    fresh_db: DbUnderTest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No CI job runs an older server, so the minimum is raised above the one that runs here.
+    monkeypatch.setattr(role_check, "_MIN_SERVER_VERSION_NUM", 990000)
+    with psycopg.connect(fresh_db.app_url) as conn:
+        found = conn.execute("SELECT current_setting('server_version_num')::int").fetchone()
+        assert found is not None
+        with pytest.raises(DbRoleError) as caught:
+            verify_db_role(conn)
+    major, minor = divmod(found[0], 10000)
+    assert caught.value.problems == (f"PostgreSQL 99 or later is required, the server runs {major}.{minor}",)
 
 
 def test_verify_db_role_stops_missing_tables(empty_db: DbUnderTest) -> None:

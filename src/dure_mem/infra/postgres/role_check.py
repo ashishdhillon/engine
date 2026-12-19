@@ -21,8 +21,11 @@ _SCHEMA = "public"
 # Append-only ledgers: the app inserts rows but never changes or removes them.
 APPEND_ONLY_TABLES = ("releases", "decision_records", "decision_audit_log", "deletion_receipts")
 
+# The oldest server this check runs on, as server_version_num gives it. MAINTAIN came in PostgreSQL 17, and
+# has_table_privilege rejects a privilege name the server does not know.
+_MIN_SERVER_VERSION_NUM = 170000
+
 # Every table privilege except SELECT, which the app always holds, and UPDATE, which is checked per column.
-# MAINTAIN came in PostgreSQL 17; on 16 has_table_privilege rejects the name, so this check needs 17 or later.
 _TABLE_PRIVILEGES = ("INSERT", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN")
 
 
@@ -44,6 +47,9 @@ _POLICIES: Mapping[str, _TablePolicy] = MappingProxyType(
 
 def verify_db_role(conn: Connection) -> None:
     """Raise DbRoleError listing every problem, or return if the connected role is safe to serve requests."""
+    # Checked first and on its own: on an older server the privilege queries fail with a driver error.
+    if (too_old := _server_version_problem(conn)) is not None:
+        raise DbRoleError([too_old])
     attributes = _role_attribute_problems(conn)
     missing = _missing_tables(conn)
     problems: list[str] = [
@@ -58,6 +64,17 @@ def verify_db_role(conn: Connection) -> None:
     ]
     if problems:
         raise DbRoleError(problems)
+
+
+def _server_version_problem(conn: Connection) -> str | None:
+    match conn.execute("SELECT current_setting('server_version_num')::int").fetchone():
+        case (int() as version,) if version < _MIN_SERVER_VERSION_NUM:
+            major, minor = divmod(version, 10000)
+            return f"PostgreSQL {_MIN_SERVER_VERSION_NUM // 10000} or later is required, the server runs {major}.{minor}"
+        case (int(),):
+            return None
+        case _:
+            return "server version not reported"
 
 
 def _role_attribute_problems(conn: Connection) -> list[str]:

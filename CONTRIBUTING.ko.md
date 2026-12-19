@@ -41,10 +41,10 @@ uv run basedpyright     # 타입 검사
 ```bash
 docker compose pull             # 태그의 최신 이미지 받기
 docker compose up -d --wait     # PostgreSQL을 띄우고 준비될 때까지 기다리기
-DURE_TEST_DB_URL=postgresql://dure_migrator:dure_migrator@127.0.0.1:5432/dure uv run pytest -n auto
+DURE_TEST_DB_URL=postgresql://dure_migrator:dure_migrator@127.0.0.1:${DURE_PG_PORT:-5432}/dure uv run pytest -n auto
 ```
 
-`DURE_TEST_DB_URL`이 없으면 데이터베이스 시험은 건너뜁니다.
+`DURE_TEST_DB_URL`이 없으면 데이터베이스 시험은 건너뜁니다. `CI`가 설정되어 있으면 건너뛰지 않고 실패합니다.
 
 PostgreSQL 마이너 릴리스가 나오면 이미지를 다시 받으세요. 안의 서버가 업데이트되어도 `0.8.7-pg18` 같은 태그는 그대로이고, `docker compose up`은 전에 받아 둔 이미지를 계속 씁니다. 컨테이너에는 볼륨이 없으므로, 새 이미지로 띄우면 데이터베이스도 빈 상태로 시작합니다.
 
