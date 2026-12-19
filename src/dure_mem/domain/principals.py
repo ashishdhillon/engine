@@ -45,6 +45,17 @@ class NameRule:
             return f"{self.kind} must not be blank"
         if not text.isprintable():
             return f"{self.kind} must be printable, got {text!r}"
+        if unicodedata.category(text[0]) in {"Mn", "Mc", "Me"}:
+            return f"{self.kind} must not start with a combining mark, got {text!a}"
+        for ch in text:
+            cp = ord(ch)
+            if (
+                unicodedata.category(ch) == "Cf"
+                or cp in {0x115F, 0x1160, 0x180E, 0x2800, 0x3164, 0xFFA0}
+                or 0xFE00 <= cp <= 0xFE0F
+                or 0xE0100 <= cp <= 0xE01EF
+            ):
+                return f"{self.kind} must not contain invisible or ignorable characters, got {text!a}"
         if text != text.strip():
             return f"{self.kind} must not have surrounding spaces, got {text!r}"
         if self.nfc and not unicodedata.is_normalized("NFC", text):
