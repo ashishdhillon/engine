@@ -330,12 +330,15 @@ def test_org_seed_matches_only_the_same_principals(current: set[tuple[str, str, 
         ("dave", "*", "member", "reserved"),
         ("da:ve", "core", "member", "':'"),
         ("dave", "co:re", "member", "':'"),
+        ("cafe\u0301", "core", "member", "NFC"),
+        ("dave", "\u1103\u116e\u1105\u1166", "member", "NFC"),
+        ("\u212b", "core", "member", "NFC"),
         ("dave", "core", "superadmin", "role"),
     ],
     ids=[
         "blank-id", "empty-team", "id-spaces", "team-spaces", "nul", "tab", "newline",
         "id-wildcard", "id-seed", "id-engine", "id-seed-capitalised", "id-engine-upper", "team-wildcard",
-        "id-colon", "team-colon", "role",
+        "id-colon", "team-colon", "id-decomposed", "team-decomposed-hangul", "id-angstrom-sign", "role",
     ],
 )
 def test_principal_record_refuses_unusable_values(principal_id: str, team_id: str, role: str, problem: str) -> None:
@@ -345,6 +348,20 @@ def test_principal_record_refuses_unusable_values(principal_id: str, team_id: st
 
 def test_principal_record_allows_a_reserved_word_inside_a_name() -> None:
     assert PrincipalRecord("seeder", "engine-team", "member").principal_id == "seeder"
+
+
+# x with an acute accent has no single code point, so the mark stays in NFC. The compatibility jamo is NFC too:
+# only the compatibility forms (NFKC, NFKD) replace it.
+@pytest.mark.parametrize(
+    "name",
+    ["caf\u00e9", "\ub450\ub808", "x\u0301", "\u3131\ud300"],
+    ids=["latin", "hangul", "mark-without-a-composed-form", "compatibility-jamo"],
+)
+def test_principal_record_allows_nfc_text_outside_ascii(name: str) -> None:
+    principal = PrincipalRecord(name, name, "member")
+
+    assert principal.principal_id == name
+    assert principal.team_id == name
 
 
 @pytest.mark.parametrize(("admin_id", "admin_team"), [("seed", "core"), ("ada", "*"), (" ada", "core")])
@@ -624,7 +641,11 @@ NAMING_COMMANDS = {
 
 
 @pytest.mark.parametrize("command", list(NAMING_COMMANDS))
-@pytest.mark.parametrize("principal_id", ["engine", "Seed", "a:b"], ids=["reserved", "reserved-capitalised", "colon"])
+@pytest.mark.parametrize(
+    "principal_id",
+    ["engine", "Seed", "a:b", "cafe\u0301"],
+    ids=["reserved", "reserved-capitalised", "colon", "decomposed"],
+)
 def test_commands_that_name_a_principal_reach_a_stored_id_the_rules_now_refuse(
     db: DbUnderTest, capsys: pytest.CaptureFixture[str], principal_id: str, command: str
 ) -> None:
@@ -759,6 +780,22 @@ def test_principal_add_refuses_a_registered_principal(db: DbUnderTest, capsys: p
     assert snapshot(db) == before
 
 
+def test_principal_add_refuses_the_decomposed_spelling_of_a_registered_id(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
+    # Stored both ways, the two spellings would be two principals that print the same.
+    composed, decomposed = "caf\u00e9", "cafe\u0301"
+    add = ("principal", "add", "--org", "acme", "--team", "core", "--role", "member", "--principal")
+    run(capsys, *SEED)
+    added, _, _ = run(capsys, *add, composed)
+    with pytest.raises(SystemExit) as exited:
+        _ = main([*add, decomposed])
+    err = capsys.readouterr().err
+
+    assert added == 0
+    assert exited.value.code == 2
+    assert "argument --principal: principal id must be in Unicode normalization form NFC, got 'cafe\\u0301'" in err
+    assert query(db, "SELECT principal_id FROM principals WHERE principal_id IN (%s, %s)", composed, decomposed) == [(composed,)]
+
+
 def test_principal_add_counts_an_org_without_its_init_release_as_unknown(db: DbUnderTest, capsys: pytest.CaptureFixture[str]) -> None:
     # The principal is already in the table, so only the org check, run first, can give this answer.
     execute(db, "INSERT INTO principals (org_id, principal_id, team_id, role) VALUES ('acme', 'bob', 'core', 'admin')")
@@ -821,8 +858,9 @@ def test_an_org_the_operator_seeds_is_usable_by_its_callers(
         ("", "org id must not be blank"),
         ("acme ", "org id must not have surrounding spaces, got 'acme '"),
         ("ac\tme", "org id must be printable, got 'ac\\tme'"),
+        ("cafe\u0301", "org id must be in Unicode normalization form NFC, got 'cafe\\u0301'"),
     ],
-    ids=["blank", "padded", "unprintable"],
+    ids=["blank", "padded", "unprintable", "decomposed"],
 )
 def test_the_operator_and_its_callers_refuse_an_org_id_with_one_message(
     db: DbUnderTest, capsys: pytest.CaptureFixture[str], org_id: str, problem: str
@@ -902,6 +940,9 @@ UNUSABLE_ARGUMENTS = {
     "add-principal-spaces": _add(principal=" bob "),
     "add-team-spaces": _add(team="core "),
     "add-org-nul": _add(org="ac\x00me"),
+    "add-principal-decomposed": _add(principal="cafe\u0301"),
+    "add-team-decomposed": _add(team="cafe\u0301"),
+    "add-org-decomposed": _add(org="cafe\u0301"),
     "add-role": _add(role="owner"),
     "set-role-role": ("principal", "set-role", "--org", "acme", "--principal", "bob", "--role", "owner"),
     "list-principal-tab": ("token", "list", "--org", "acme", "--principal", "bob\tx"),
@@ -915,6 +956,9 @@ UNUSABLE_ARGUMENTS = {
     "seed-member-engine": _seed("ada", "core", "engine:core:member"),
     "seed-member-team-wildcard": _seed("ada", "core", "bob:*:member"),
     "seed-member-spaces": _seed("ada", "core", "bob :core:member"),
+    "seed-admin-decomposed": _seed(admin="cafe\u0301"),
+    "seed-team-decomposed": _seed(team="cafe\u0301"),
+    "seed-member-decomposed": _seed("ada", "core", "cafe\u0301:core:member"),
 }
 
 
