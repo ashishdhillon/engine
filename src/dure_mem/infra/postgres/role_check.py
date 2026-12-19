@@ -21,9 +21,9 @@ _SCHEMA = "public"
 # Append-only ledgers: the app inserts rows but never changes or removes them.
 APPEND_ONLY_TABLES = ("releases", "decision_records", "decision_audit_log", "deletion_receipts")
 
-# Every PostgreSQL 16 table privilege except SELECT, which the app always holds, and UPDATE, which is checked
-# per column. PostgreSQL 17 adds MAINTAIN, a name 16 rejects, so it can join once 16 is no longer supported.
-_TABLE_PRIVILEGES = ("INSERT", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER")
+# Every table privilege except SELECT, which the app always holds, and UPDATE, which is checked per column.
+# MAINTAIN came in PostgreSQL 17; on 16 has_table_privilege rejects the name, so this check needs 17 or later.
+_TABLE_PRIVILEGES = ("INSERT", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN")
 
 
 @dataclass(frozen=True)

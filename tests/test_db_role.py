@@ -184,6 +184,7 @@ def test_verify_db_role_lists_a_stray_grant_next_to_a_role_attribute(
         ("GRANT TRUNCATE ON principals TO dure_app", "TRUNCATE on principals"),
         *[(f"GRANT REFERENCES ON {t} TO dure_app", f"REFERENCES on {t}") for t in CHECKED_TABLES],
         *[(f"GRANT TRIGGER ON {t} TO dure_app", f"TRIGGER on {t}") for t in CHECKED_TABLES],
+        *[(f"GRANT MAINTAIN ON {t} TO dure_app", f"MAINTAIN on {t}") for t in CHECKED_TABLES],
     ],
 )
 def test_verify_db_role_stops_an_extra_privilege(fresh_db: DbUnderTest, grant: LiteralString, problem: str) -> None:

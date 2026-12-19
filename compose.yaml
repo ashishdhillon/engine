@@ -2,7 +2,7 @@
 # the app connects as dure_app, which sql/001_init_v0_1.sql creates without a password.
 services:
   postgres:
-    image: pgvector/pgvector:${DURE_PG_TAG:-0.8.7-pg16}
+    image: pgvector/pgvector:${DURE_PG_TAG:-0.8.7-pg18}
     environment:
       POSTGRES_USER: dure_migrator
       POSTGRES_PASSWORD: dure_migrator

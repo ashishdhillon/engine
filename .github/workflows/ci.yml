@@ -25,7 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         # Each supported PostgreSQL image. uv installs the Python that .python-version names, as in the lint job.
-        pg: ["0.8.7-pg16", "0.8.7-pg17"]
+        pg: ["0.8.7-pg17", "0.8.7-pg18"]
     env:
       # conftest fails instead of skipping the database tests when CI is set and this is missing. The user,
       # password and database repeat compose.yaml's; 127.0.0.1 is the address compose binds the port to.

@@ -34,6 +34,20 @@ uv run basedpyright     # type check
 
 Run these before you push.
 
+### Database
+
+The supported PostgreSQL versions are 17 and 18, with pgvector 0.8.7. CI runs the tests on both. `compose.yaml` starts 18 by default; set `DURE_PG_TAG=0.8.7-pg17` for 17, and `DURE_PG_PORT` if port 5432 is taken.
+
+```bash
+docker compose pull             # fetch the current image for the tag
+docker compose up -d --wait     # start PostgreSQL and wait until it is ready
+DURE_TEST_DB_URL=postgresql://dure_migrator:dure_migrator@127.0.0.1:5432/dure uv run pytest -n auto
+```
+
+Without `DURE_TEST_DB_URL` the database tests are skipped.
+
+Pull the image again after each PostgreSQL minor release. The tag, such as `0.8.7-pg18`, stays the same when the server inside it is updated, and `docker compose up` keeps using the image you pulled before. The container has no volume, so starting it from a new image also starts with an empty database.
+
 Follow the code conventions in [CONVENTIONS.md](CONVENTIONS.md). Reviews refer to them.
 
 ## Use of AI
