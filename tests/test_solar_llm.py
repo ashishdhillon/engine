@@ -24,10 +24,11 @@ import pytest
 from dure_mem.config import LlmSettings
 from dure_mem.domain.gates import quote_span
 from dure_mem.domain.models import ScopeRef
+from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import LlmUnavailableError
 from dure_mem.infra.upstage import pricing, transport
 from dure_mem.infra.upstage.fake import FakeLlm
-from dure_mem.infra.upstage.llm_client import ModelIdWarnings, SolarLlm, hmac_sha256
+from dure_mem.infra.upstage.llm_client import ModelIdWarnings, SolarLlm
 from dure_mem.infra.upstage.pricing import PriceBand
 from dure_mem.infra.upstage.transport import HttpResponse, Transport, urllib_transport
 from dure_mem.ports.ledger import LedgerRow
@@ -979,20 +980,6 @@ def test_content_that_is_json_but_not_an_object_is_an_invalid_response():
     with pytest.raises(LlmUnavailableError) as e:
         llm.extract_claims("x", previous_text=None, scope=SCOPE)
     assert str(e.value) == "invalid_response: content is not a JSON object"
-
-
-# Prompt HMAC
-
-
-def test_hmac_sha256_gives_the_rfc_4231_digest():
-    """RFC 4231, test case 2."""
-    digest = hmac_sha256(b"Jefe")(b"what do ya want for nothing?")
-    assert digest.hex() == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-
-
-def test_hmac_sha256_refuses_an_empty_key():
-    with pytest.raises(ValueError, match="empty"):
-        hmac_sha256(b"")
 
 
 # Fake

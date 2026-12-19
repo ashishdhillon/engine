@@ -18,8 +18,9 @@ from datetime import UTC, datetime
 
 from dure_mem.config import LlmSettings
 from dure_mem.domain.models import ScopeRef
+from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import LlmUnavailableError
-from dure_mem.infra.upstage.llm_client import PINNED_MODEL_ID, SolarLlm, hmac_sha256
+from dure_mem.infra.upstage.llm_client import PINNED_MODEL_ID, SolarLlm
 from dure_mem.infra.upstage.pricing import PRICES
 from dure_mem.infra.upstage.transport import HttpResponse, urllib_transport
 from dure_mem.ports.ledger import LedgerRow
