@@ -29,7 +29,7 @@ from starlette.requests import Request
 from dure_mem.adapters.mcp.auth import caller_of
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.tokens import Scope
-from dure_mem.errors import DureError, ErrorCode
+from dure_mem.errors import DureError, ErrorCode, StoreUnavailableError
 from dure_mem.ports.audit import AuditPort, EntryRejection
 
 
@@ -137,11 +137,13 @@ class DureMCPServer(MCPServer):
         except DureError as e:
             return _error_result(e)
         except UnexpectedToolError as e:
-            # The tool crashed. A DureError it raised on purpose still gets the envelope; anything else stays a
-            # server error, logged by the SDK, and the caller sees only that the tool failed.
-            if isinstance(e.__cause__, DureError):
-                return _error_result(e.__cause__)
-            raise
+            # The tool crashed. A DureError it raised on purpose, or a store failure the caller may retry, gets the
+            # envelope; anything else stays a server error, logged by the SDK, and the caller sees only that the
+            # tool failed.
+            error = _tool_error(e.__cause__)
+            if error is None:
+                raise
+            return _error_result(error)
         except ToolError as e:
             # Only the SDK's own argument validation is the caller's fault.
             if isinstance(e.__cause__, ValidationError):
@@ -176,6 +178,19 @@ class DureMCPServer(MCPServer):
         # The audit port is sync and its writer may block, so it runs in a worker thread, off the event loop.
         await anyio.to_thread.run_sync(self._audit.record_entry_rejection, caller, tool, result, code)
         raise DureError(code, message)
+
+
+def _tool_error(failure: BaseException | None) -> DureError | None:
+    """The envelope error for what a tool raised, or None when the caller is only told that the tool failed. A
+    store failure that is not retryable stays a server error: after a write lost its connection, whether it
+    committed is unknown, and no error code says so."""
+    match failure:
+        case DureError():
+            return failure
+        case StoreUnavailableError(retryable=True):
+            return DureError("STORE_UNAVAILABLE", "the database is unavailable; the same call may be sent again")
+        case _:
+            return None
 
 
 def _error_result(error: DureError) -> CallToolResult:

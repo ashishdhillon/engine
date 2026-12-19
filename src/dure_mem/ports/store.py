@@ -1,5 +1,6 @@
 """The store port: every query runs in a unit of work bound to an authenticated caller."""
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Protocol
 
@@ -66,8 +67,9 @@ class StorePort(Protocol):
     Both methods raise StoreAccessError before touching the database when caller is not a
     CallerPrincipal, when admin_review is not a bool or is asked for by a caller whose role is not admin, or
     (write_tx) when internal_capability names another org. Every database failure leaves as a StoreError.
-    A connection lost inside the block of write_tx raises a StoreUnavailableError that is not retryable;
-    inside read_tx, or before the block starts, one that is.
+    A connection lost before the block starts raises a retryable ConnectionLostError, since nothing has run. One
+    lost inside the block of write_tx, or at its commit, raises one that is not retryable, and the block is never
+    run again. Reads go through read, the one place that runs a read again.
     """
 
     def write_tx(
@@ -78,6 +80,8 @@ class StorePort(Protocol):
         internal_capability: InternalCapability | None = None,
     ) -> AbstractContextManager[UnitOfWork]: ...
 
-    def read_tx(self, caller: CallerPrincipal, *, admin_review: bool = False) -> AbstractContextManager[UnitOfWork]:
-        """A read-only transaction: a write through the unit of work fails with a StoreError."""
+    def read[T](self, caller: CallerPrincipal, block: Callable[[UnitOfWork], T], *, admin_review: bool = False) -> T:
+        """Run block in a read-only transaction and return what it returns; a write through the unit of work fails
+        with a StoreError. When the connection is lost, block runs once more on a new connection, so it must have
+        no effect outside the transaction. A second loss in a row raises a retryable ConnectionLostError."""
         ...

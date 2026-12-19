@@ -474,6 +474,7 @@ EXPECTED_RETRYABLE: dict[ErrorCode, bool] = {
     "DELETE_RESIDUAL_FOUND": True,
     "DELETE_FAILED": True,
     "LOCK_TIMEOUT": True,
+    "STORE_UNAVAILABLE": True,
 }
 
 

@@ -1,5 +1,6 @@
 """The Postgres store: admission, one pooled connection per transaction, and its repositories."""
 
+import logging
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
@@ -9,11 +10,14 @@ import psycopg
 from psycopg import sql
 
 from dure_mem.domain.models import CallerPrincipal, InternalCapability
-from dure_mem.errors import StoreAccessError
+from dure_mem.errors import StoreAccessError, StoreError
 from dure_mem.infra.postgres.connection_type import Connection
 from dure_mem.infra.postgres.pool import Pool
+from dure_mem.infra.postgres.read_retry import runs_again
 from dure_mem.infra.postgres.repos import PgKnowledge, PgReleases
 from dure_mem.infra.postgres.session import Session, store_error
+
+logger = logging.getLogger(__name__)
 
 # The settings a repository may change for one transaction. The caller's org, team and principal reach SQL
 # as bind parameters; set_local takes only these names, and its callers must not pass identity as a value.
@@ -114,9 +118,25 @@ class PgStore:
 
     @contextmanager
     def read_tx(self, caller: CallerPrincipal, *, admin_review: bool = False) -> Generator[PgUnitOfWork]:
+        """One read-only transaction, run once. A connection lost inside it raises a retryable
+        ConnectionLostError; read is the one that runs the block again."""
         _admit(caller, admin_review, None)
         with self._transaction(caller, admin_review, writing=False) as uow:
             yield uow
+
+    def read[T](self, caller: CallerPrincipal, block: Callable[[PgUnitOfWork], T], *, admin_review: bool = False) -> T:
+        """Run block in a read-only transaction and return what it returns. When the connection is lost, block runs
+        again on a new connection as read_retry.runs_again allows; the last failure is raised."""
+        runs = 1
+        while True:
+            try:
+                with self.read_tx(caller, admin_review=admin_review) as uow:
+                    return block(uow)
+            except StoreError as e:
+                if not runs_again(e, runs):
+                    raise
+                logger.warning("a read lost its connection (run %d); running it again on a new connection", runs)
+                runs += 1
 
     @contextmanager
     def _transaction(

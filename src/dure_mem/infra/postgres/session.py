@@ -16,6 +16,7 @@ from psycopg_pool import PoolClosed, PoolTimeout
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.errors import (
     CommitRefusedError,
+    ConnectionLostError,
     LockTimeoutError,
     StoreError,
     StoreUnavailableError,
@@ -44,7 +45,7 @@ def store_error(exc: psycopg.Error, *, broken: bool, writing: bool) -> StoreErro
         case _ if broken:
             # A loss during COMMIT may leave the write committed, and running it again could apply it twice. A loss
             # is not told apart by when it happened, so every loss in a write transaction is not retryable.
-            return StoreUnavailableError("the database connection was lost", retryable=not writing, sqlstate=exc.sqlstate)
+            return ConnectionLostError("the database connection was lost", retryable=not writing, sqlstate=exc.sqlstate)
         case _:
             return StoreError(f"the database refused the request ({type(exc).__name__})", sqlstate=exc.sqlstate)
 
