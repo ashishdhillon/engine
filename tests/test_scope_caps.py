@@ -1,7 +1,5 @@
 """Token scope caps (13.1 item 4): the intersection of the kind cap and the role cap."""
 
-from __future__ import annotations
-
 from collections.abc import Mapping
 from typing import get_args
 

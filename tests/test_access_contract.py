@@ -4,8 +4,6 @@ The store's filter is SQL and can_see_scope is Python, written separately, so a 
 here as a mismatch. Each caller is one test case, and a failure lists the buckets that disagree.
 """
 
-from __future__ import annotations
-
 import psycopg
 import pytest
 

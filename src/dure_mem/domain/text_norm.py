@@ -13,8 +13,6 @@ calling code or stored data is wrong, and it must not be reported as the caller'
 Standard library only.
 """
 
-from __future__ import annotations
-
 import hmac
 import json
 import math
@@ -177,11 +175,16 @@ def _number(value: float) -> str:
     return body if number > 0 else "-" + body
 
 
-def _keyed_hash(key: bytes, data: bytes) -> bytes:
+def hmac_sha256(key: bytes) -> Callable[[bytes], bytes]:
+    """HMAC-SHA256 under key, as a function of the bytes to hash.
+
+    The one place the engine computes HMAC-SHA256: the digests below use it, and so does the LLM client's prompt
+    digest. The key is checked when the function is made, so a client given the function fails before it hashes.
+    """
     if not key:
         # An empty key still gives a digest, but anyone can compute it, so it is no longer a keyed hash.
         raise ValueError("the HMAC key is empty")
-    return hmac.new(key, data, "sha256").digest()
+    return lambda data: hmac.new(key, data, "sha256").digest()
 
 
 def content_hmac(key: bytes, text: str) -> bytes:
@@ -191,12 +194,12 @@ def content_hmac(key: bytes, text: str) -> bytes:
     A composed and a decomposed copy of one document get the same digest, so the second is a duplicate of the
     first and a tombstone for one stops the other. Whitespace is not folded: a reformatted document is new text.
     """
-    return _keyed_hash(key, _CONTENT_LABEL + nfc(text).encode())
+    return hmac_sha256(key)(_CONTENT_LABEL + nfc(text).encode())
 
 
 def quote_norm_hmac(key: bytes, quote: str) -> bytes:
     """The 32 bytes a quote is suppressed by: HMAC-SHA256 over the quote label and quote_norm(quote) in UTF-8."""
-    return _keyed_hash(key, _QUOTE_LABEL + quote_norm(quote).encode())
+    return hmac_sha256(key)(_QUOTE_LABEL + quote_norm(quote).encode())
 
 
 def diff_hmac(key: bytes, payload: JsonValue) -> bytes:
@@ -204,7 +207,7 @@ def diff_hmac(key: bytes, payload: JsonValue) -> bytes:
 
     The caller builds the payload and orders its arrays; this function fixes only what is the same for any payload.
     """
-    return _keyed_hash(key, _canonical(payload, nfc).encode())
+    return hmac_sha256(key)(_canonical(payload, nfc).encode())
 
 
 def diff_hash_text(digest: bytes) -> str:

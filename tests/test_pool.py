@@ -1,7 +1,5 @@
 """The connection pool: its settings, one connection per transaction, its timeouts and connect failures."""
 
-from __future__ import annotations
-
 import logging
 import math
 import time

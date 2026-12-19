@@ -6,8 +6,6 @@ SET ROLE, so any role membership is reported as a problem on its own. For the sa
 must be the checked role: SET ROLE NONE returns to the role that logged in, which nothing else here looks at.
 """
 
-from __future__ import annotations
-
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from types import MappingProxyType

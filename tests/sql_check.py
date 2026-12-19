@@ -28,8 +28,6 @@ match on the verb alone, so English text such as "COPY failed, retry" is reporte
 would take a SQL parser.
 """
 
-from __future__ import annotations
-
 import ast
 import importlib.util
 import re

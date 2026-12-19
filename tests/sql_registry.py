@@ -10,8 +10,6 @@ bench entry point builds an in-process CallerPrincipal for the dedicated bench o
 reset uses the migration role for that org only. Both are reviewed in the harness repository.
 """
 
-from __future__ import annotations
-
 from tests.sql_check import Entry
 
 REGISTRY: tuple[Entry, ...] = (

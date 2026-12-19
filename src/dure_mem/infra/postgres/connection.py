@@ -1,7 +1,5 @@
 """Opening database connections without letting the password reach errors or logs."""
 
-from __future__ import annotations
-
 import psycopg
 
 from dure_mem.config import DbUrl

@@ -1,7 +1,5 @@
 """Bearer token verification, the generic 401 and the security log, with the in-memory store."""
 
-from __future__ import annotations
-
 import hashlib
 import logging
 import threading

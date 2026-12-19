@@ -3,8 +3,6 @@
 Standard library only.
 """
 
-from __future__ import annotations
-
 from collections.abc import Iterable
 
 from dure_mem.domain.text_norm import fold_whitespace, nfc

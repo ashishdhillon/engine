@@ -1,7 +1,5 @@
 """Engine errors. Standard library only, so every layer may import this module."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 from typing import Literal
 

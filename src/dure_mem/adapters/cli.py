@@ -1,8 +1,6 @@
 """The `dure` operator commands. They connect only through DURE_MIGRATOR_DB_URL and are not mounted on any
 HTTP server: in 0.1 they are the only way to change principals and tokens."""
 
-from __future__ import annotations
-
 import argparse
 import sys
 from collections.abc import Callable, Sequence
@@ -164,7 +162,7 @@ def _seed_org_parser(commands: Commands, org: argparse.ArgumentParser) -> None:
 
 
 def _token_parsers(commands: Commands, org: argparse.ArgumentParser) -> None:
-    token = commands.add_parser("token").add_subparsers(dest="action", required=True)
+    token = commands.add_parser("token", suggest_on_error=True).add_subparsers(dest="action", required=True)
     issue = token.add_parser("issue", parents=[org], help="issue a token and print it once")
     issue.add_argument("--principal", required=True, type=_name)
     issue.add_argument("--kind", required=True, type=_kind, metavar="|".join(TOKEN_KINDS))
@@ -187,7 +185,7 @@ _PRINCIPAL_ADD_HELP = (
 
 
 def _principal_parsers(commands: Commands, org: argparse.ArgumentParser) -> None:
-    principal = commands.add_parser("principal").add_subparsers(dest="action", required=True)
+    principal = commands.add_parser("principal", suggest_on_error=True).add_subparsers(dest="action", required=True)
     add = principal.add_parser(
         "add",
         parents=[org],
@@ -207,11 +205,14 @@ def _principal_parsers(commands: Commands, org: argparse.ArgumentParser) -> None
 
 
 def _parser() -> argparse.ArgumentParser:
+    # suggest_on_error adds "maybe you meant" to an unknown subcommand. A parser made by add_parser does not take
+    # it from its parent, so the parsers that have subcommands of their own (token, principal) set it as well.
     parser = argparse.ArgumentParser(
         prog="dure",
         description="dure operator commands",
         epilog=_EXIT_STATUS,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        suggest_on_error=True,
     )
     parser.set_defaults(scope=None)  # only `token issue` takes --scope; _parse_args reads it for every command
     commands = parser.add_subparsers(dest="command", required=True)

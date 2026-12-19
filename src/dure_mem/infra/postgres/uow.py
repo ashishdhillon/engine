@@ -1,7 +1,5 @@
 """The Postgres store: admission, one pooled connection per transaction, and its repositories."""
 
-from __future__ import annotations
-
 import time
 from collections.abc import Callable, Generator
 from contextlib import contextmanager

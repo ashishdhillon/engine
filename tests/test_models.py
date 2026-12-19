@@ -2,8 +2,6 @@
 the NameRules of domain/principals.py, so a value object refuses an id with the same message as the operator
 commands."""
 
-from __future__ import annotations
-
 from typing import cast, get_args
 
 import pytest
@@ -37,12 +35,13 @@ def test_valid_caller_principal_is_built() -> None:
     assert caller.principal_id == "p1"
 
 
-# (field, value, the NameRule's message). Blank, padded and unprintable ids are refused for every id field;
-# reserved values (in any letter case) and the ':' separator for principal and team ids.
+# (field, value, the NameRule's message). Blank, padded and unprintable ids and ids that are not NFC are refused
+# for every id field; reserved values (in any letter case) and the ':' separator for principal and team ids.
 CALLER_ID_CASES = [
     ("org_id", "", "org id must not be blank"),
     ("org_id", " o1", "org id must not have surrounding spaces, got ' o1'"),
     ("org_id", "o\t1", "org id must be printable, got 'o\\t1'"),
+    ("org_id", "cafe\u0301", "org id must be in Unicode normalization form NFC, got 'cafe\\u0301'"),
     ("principal_id", " ", "principal id must not be blank"),
     ("principal_id", " p1 ", "principal id must not have surrounding spaces, got ' p1 '"),
     ("principal_id", "p\x001", "principal id must be printable, got 'p\\x001'"),
@@ -50,11 +49,13 @@ CALLER_ID_CASES = [
     ("principal_id", "SEED", "principal id 'SEED' is reserved"),
     ("principal_id", "Engine", "principal id 'Engine' is reserved"),
     ("principal_id", "p:1", "principal id must not contain ':', got 'p:1'"),
+    ("principal_id", "cafe\u0301", "principal id must be in Unicode normalization form NFC, got 'cafe\\u0301'"),
     ("team_id", "", "team id must not be blank"),
     ("team_id", "t1\n", "team id must be printable, got 't1\\n'"),
     ("team_id", " t1", "team id must not have surrounding spaces, got ' t1'"),
     ("team_id", "*", "team id '*' is reserved"),
     ("team_id", "t:1", "team id must not contain ':', got 't:1'"),
+    ("team_id", "\u1103\u116e", "team id must be in Unicode normalization form NFC, got '\\u1103\\u116e'"),
 ]
 
 
@@ -116,18 +117,21 @@ SCOPE_CASES = [
     ("", "team", "t1", "org id must not be blank"),
     (" o1", "team", "t1", "org id must not have surrounding spaces, got ' o1'"),
     ("o\x7f1", "team", "t1", "org id must be printable, got 'o\\x7f1'"),
+    ("cafe\u0301", "team", "t1", "org id must be in Unicode normalization form NFC, got 'cafe\\u0301'"),
     ("o1", "group", "t1", "scope_type 'group' is not one of ('personal', 'team', 'org')"),
     ("o1", "team", "", "team id must not be blank"),
     ("o1", "team", "\tt1", "team id must be printable, got '\\tt1'"),
     ("o1", "team", " t1", "team id must not have surrounding spaces, got ' t1'"),
     ("o1", "team", "*", "team id '*' is reserved"),
     ("o1", "team", "t:1", "team id must not contain ':', got 't:1'"),
+    ("o1", "team", "cafe\u0301", "team id must be in Unicode normalization form NFC, got 'cafe\\u0301'"),
     ("o1", "personal", " ", "principal id must not be blank"),
     ("o1", "personal", "p1 ", "principal id must not have surrounding spaces, got 'p1 '"),
     ("o1", "personal", "p\n1", "principal id must be printable, got 'p\\n1'"),
     ("o1", "personal", "*", "principal id '*' is reserved"),
     ("o1", "personal", "ENGINE", "principal id 'ENGINE' is reserved"),
     ("o1", "personal", "p:1", "principal id must not contain ':', got 'p:1'"),
+    ("o1", "personal", "cafe\u0301", "principal id must be in Unicode normalization form NFC, got 'cafe\\u0301'"),
     ("o1", "org", "t1", "owner_id of an org scope must be '*', got 't1'"),
     ("o1", "org", " * ", "owner_id of an org scope must be '*', got ' * '"),
 ]

@@ -1,7 +1,5 @@
 """Migration 001, the dure_app grants and verify_db_role."""
 
-from __future__ import annotations
-
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, nullcontext

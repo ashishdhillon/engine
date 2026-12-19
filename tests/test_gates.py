@@ -1,7 +1,5 @@
 """The quote gate: a candidate's quote and its condition quotes must be in the recorded text, character for character."""
 
-from __future__ import annotations
-
 import pytest
 
 from dure_mem.domain.gates import conditions_quoted, quote_span

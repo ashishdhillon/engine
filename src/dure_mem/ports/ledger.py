@@ -1,7 +1,5 @@
 """Usage ledger port: one row per paid model call, written by whoever implements the sink."""
 
-from __future__ import annotations
-
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal

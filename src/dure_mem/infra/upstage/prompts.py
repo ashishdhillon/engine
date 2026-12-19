@@ -1,7 +1,5 @@
 """The Solar prompts: the system text and the strict JSON schema of each call."""
 
-from __future__ import annotations
-
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass

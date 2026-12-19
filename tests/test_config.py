@@ -4,8 +4,6 @@ LlmSettings refuses an empty or unsendable key and a budget that is not a finite
 the key. ServerSettings reads the deployment host, origin and request limits, keeps the loopback bind and refuses a
 value that could never match or would turn a limit off."""
 
-from __future__ import annotations
-
 import pytest
 from psycopg import conninfo
 

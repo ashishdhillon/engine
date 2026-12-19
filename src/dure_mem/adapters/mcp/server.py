@@ -6,8 +6,6 @@ Only /healthz is public. The time limit wraps the bearer check too, so a slow to
 The MCP route checks its own Host and Origin headers and body size, from the same settings.
 """
 
-from __future__ import annotations
-
 import argparse
 import logging
 import sys

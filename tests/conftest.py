@@ -9,8 +9,6 @@ DURE_TEST_DB_URL points at any database on the test server, connected as the mig
 in compose.yaml and CI). Without it the database tests are skipped, except in CI where they fail.
 """
 
-from __future__ import annotations
-
 import fcntl
 import os
 import uuid

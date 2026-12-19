@@ -1,7 +1,5 @@
 """Transaction safety: lost connections, caught failures, rollback errors and per-request settings."""
 
-from __future__ import annotations
-
 import contextlib
 import logging
 import time

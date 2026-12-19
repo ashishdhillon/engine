@@ -1,7 +1,8 @@
 """Solar mini 4.5 behind LlmPort.
 
-SolarLlm runs one call: it builds the request, takes the concurrency slots, reserves the budget, sends through
-transport.send, charges what the outcome may have cost, and writes the call's ledger row once the slots are released.
+SolarLlm runs one call: it builds the request, takes the concurrency slots, reserves the budget at the price band
+in force then, sends through transport.send, charges what the outcome may have cost, and writes the call's ledger row
+once the slots are released.
 The limits and the budget are per SolarLlm instance and live in process memory: a second process has its own, and a
 restart counts the budget from zero again.
 Not owned here: writing llm_usage_ledger to Postgres (the injected `ledger` sink does that)
@@ -10,9 +11,6 @@ A sink that raises is logged with the row (without its prompt HMAC) and the exce
 still returns its answer or raises its LlmUnavailableError: the call is paid and already counted in the budget.
 """
 
-from __future__ import annotations
-
-import hmac
 import json
 import logging
 import threading
@@ -64,14 +62,6 @@ log = logging.getLogger(__name__)
 PINNED_MODEL_ID = "solar-mini-4-5-261203"
 
 
-def hmac_sha256(key: bytes) -> Callable[[bytes], bytes]:
-    """The `prompt_hmac` for SolarLlm: HMAC-SHA256 of the request body under key."""
-    if not key:
-        # An empty key still gives a digest, but anyone can compute it, so it is no longer a keyed hash.
-        raise ValueError("the prompt HMAC key is empty")
-    return lambda body: hmac.new(key, body, "sha256").digest()
-
-
 @dataclass(frozen=True)
 class _Request:
     """One call as it is sent and billed, built in one place so the sent, hashed and estimated text cannot differ."""
@@ -81,13 +71,16 @@ class _Request:
     record_id: int | None
     payload: str = field(repr=False)  # estimated from; derives from the source text
     body: bytes = field(repr=False)  # payload encoded once: what is sent and what prompt_hmac hashed
-    band: PriceBand  # the price when the call starts
     reservation: Usage  # held against the budget during the call; charged when the provider may have billed it
     prompt_hmac: bytes = field(repr=False)  # of body, computed before the send, so a failing hash costs nothing
 
-    @property
-    def reservation_usd(self) -> float:
-        return cost_usd(self.band, self.reservation)
+
+@dataclass(frozen=True)
+class _Held:
+    """The price band a call is billed at and its reservation at that band, both taken once the call holds its slots."""
+
+    band: PriceBand
+    reservation: Reservation
 
 
 @dataclass
@@ -195,16 +188,24 @@ class SolarLlm:
         # Exits run in reverse: the reservation is settled, then the slots are released, then the ledger row is
         # written, so a slow sink holds no slot. The slots come before the reservation: a call queued behind its own
         # org's 429s, or waiting for a free key slot, holds no reservation that could push another call over the cap.
+        # That wait can cross a price change, so the band is read with the reservation, after the slots.
         with (
             self._ledger_after() as pending,
             self._slots.hold(scope.org_id),
-            self._budget.reserve(request.reservation_usd) as held,
+            self._reserve_at_current_band(request) as held,
         ):
             outcome = send(self._post(request.body), sleep=self._sleep, clock=self._clock)
             answer, meta = self._bill(request, held, pending, outcome)
         if answer.finish_reason == "length":
             raise LlmUnavailableError("invalid_response", f"output truncated at max_tokens={self._settings.max_tokens}")
         return content_object(answer.content), meta
+
+    @contextmanager
+    def _reserve_at_current_band(self, request: _Request) -> Generator[_Held]:
+        """Reads the price band now and holds the request's reservation at it until the block exits."""
+        band = price_at(self._clock())
+        with self._budget.reserve(cost_usd(band, request.reservation)) as reservation:
+            yield _Held(band, reservation)
 
     @contextmanager
     def _ledger_after(self) -> Generator[_PendingRow]:
@@ -229,7 +230,7 @@ class SolarLlm:
             log.error("LLM ledger write failed: %s (%s)", replace(row, prompt_hmac=b""), type(e).__name__)
 
     def _bill(
-        self, request: _Request, held: Reservation, pending: _PendingRow, outcome: Outcome
+        self, request: _Request, held: _Held, pending: _PendingRow, outcome: Outcome
     ) -> tuple[Answered, LlmCallMeta]:
         """Charges what the outcome may have cost, and raises for every outcome but an answer."""
         match outcome:
@@ -278,8 +279,9 @@ class SolarLlm:
             record_id=record_id,
             payload=payload,
             body=body,
-            band=price_at(self._clock()),
             reservation=Usage.estimated(payload, self._settings.max_tokens),
+            # The body as it is sent, with no label in front, unlike the content and quote digests: it is a JSON
+            # object, so it starts with "{" and never with one of their labels.
             prompt_hmac=self._prompt_hmac(body),
         )
 
@@ -289,12 +291,12 @@ class SolarLlm:
         return lambda: self._transport(self._url, headers, body, self._settings.timeout)
 
     def _record(
-        self, request: _Request, held: Reservation, usage: Usage, model_id: str
+        self, request: _Request, held: _Held, usage: Usage, model_id: str
     ) -> tuple[LedgerRow, LlmCallMeta]:
         """Settles the call against the budget and returns its ledger row and meta."""
-        usd = cost_usd(request.band, usage)
+        usd = cost_usd(held.band, usage)
         # Settled before the sink runs: while the ledger row is written, the call counts once, not twice.
-        self._budget.settle(held, usd)
+        self._budget.settle(held.reservation, usd)
         row = LedgerRow(
             org_id=request.scope.org_id,
             scope_type=request.scope.scope_type,
@@ -307,7 +309,7 @@ class SolarLlm:
             cached_tokens=usage.cached_tokens,
             estimated_usd=usd,
             usd_is_estimate=usage.is_estimate,
-            price_table_id=request.band.id,
+            price_table_id=held.band.id,
             prompt_hmac=request.prompt_hmac,
         )
         return row, LlmCallMeta(

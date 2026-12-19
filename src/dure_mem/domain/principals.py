@@ -1,8 +1,7 @@
 """The principals of an org as the operator commands write them: the rules for org, principal and team ids,
 the set of principals a seed creates, and the refusals of the registry commands. No database here."""
 
-from __future__ import annotations
-
+import unicodedata
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -19,13 +18,17 @@ ORG_WIDE_OWNER = "*"
 @dataclass(frozen=True)
 class NameRule:
     """What a stored id must look like: not blank, printable (no NUL, tab or newline, which would also break the
-    tab-separated `dure token list`), no spaces around it, none of the separator characters, and not one of the
-    values reserved for this kind of id in any letter case. A reserved value, or one that differs from it only in
-    case, would read as the org-wide scope or as a non-human actor in the audit trail."""
+    tab-separated `dure token list`), no spaces around it, in NFC, none of the separator characters, and not one of
+    the values reserved for this kind of id in any letter case. A reserved value, or one that differs from it only
+    in case, would read as the org-wide scope or as a non-human actor in the audit trail. A composed and a
+    decomposed spelling of one id print the same, so stored both ways they would be two principals that the audit
+    trail cannot tell apart."""
 
     kind: str
     reserved: frozenset[str] = frozenset()
     separators: str = ""
+    # False only for a name that is looked up and never stored.
+    nfc: bool = True
 
     def check(self, text: str) -> None:
         """Raise ValueError naming the first problem, if there is one."""
@@ -44,6 +47,9 @@ class NameRule:
             return f"{self.kind} must be printable, got {text!r}"
         if text != text.strip():
             return f"{self.kind} must not have surrounding spaces, got {text!r}"
+        if self.nfc and not unicodedata.is_normalized("NFC", text):
+            # !a shows the code points: the text itself prints the same in both spellings.
+            return f"{self.kind} must be in Unicode normalization form NFC, got {text!a}"
         for separator in self.separators:
             if separator in text:
                 return f"{self.kind} must not contain {separator!r}, got {text!r}"
@@ -53,7 +59,8 @@ class NameRule:
 
 
 # Any usable name: the operator commands take it for a principal or token they only look up (adapters/cli.py).
-NAME = NameRule("name")
+# It takes every normalization form, so a stored id that is not NFC can still be named.
+NAME = NameRule("name", nfc=False)
 # The one rule for an org id. The operator commands and the identity values of domain/models.py both check with
 # it, so every org the operator creates is usable there. It reserves nothing and allows ':'.
 ORG_ID = NameRule("org id")

@@ -1,7 +1,5 @@
 """How many Solar calls may be in flight at once, per org and per API key."""
 
-from __future__ import annotations
-
 import threading
 from collections.abc import Generator
 from contextlib import contextmanager

@@ -1,7 +1,5 @@
 """What the store admits, what its repositories return, and what it never puts in a session setting."""
 
-from __future__ import annotations
-
 import math
 import threading
 import time

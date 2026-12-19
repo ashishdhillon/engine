@@ -1,7 +1,5 @@
 """Test-only token store, audit store and a small world of one org, for the auth and MCP tests."""
 
-from __future__ import annotations
-
 import dataclasses
 import itertools
 from dataclasses import dataclass, field

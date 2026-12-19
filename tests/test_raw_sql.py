@@ -1,7 +1,5 @@
 """SQL runs only in the store, and the exceptions are the rows of tests/sql_registry.py. CI runs this."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 import pytest

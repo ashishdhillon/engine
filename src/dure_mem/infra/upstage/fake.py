@@ -1,7 +1,5 @@
 """LlmPort with fixed answers, for tests and runs without network."""
 
-from __future__ import annotations
-
 from collections.abc import Sequence
 
 from dure_mem.domain.models import ScopeRef

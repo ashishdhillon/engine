@@ -3,8 +3,6 @@
 Expected values are written here, not taken from the code.
 """
 
-from __future__ import annotations
-
 import struct
 import sys
 import unicodedata
@@ -22,6 +20,7 @@ from dure_mem.domain.text_norm import (
     diff_hash_text,
     diff_hmac,
     fold_whitespace,
+    hmac_sha256,
     jcs,
     nfc,
     quote_norm,
@@ -453,6 +452,28 @@ def test_jcs_rejects_what_is_not_json(value: object, message: str) -> None:
         _ = jcs(value)  # pyright: ignore[reportArgumentType]
 
 
+def test_hmac_sha256_gives_the_rfc_4231_digest() -> None:
+    """RFC 4231, test case 2."""
+    digest = hmac_sha256(b"Jefe")(b"what do ya want for nothing?")
+    assert digest.hex() == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+
+
+# The first case only builds the function: the key is refused before anything is hashed.
+@pytest.mark.parametrize(
+    "hash_under_an_empty_key",
+    [
+        lambda: hmac_sha256(b""),
+        lambda: content_hmac(b"", "text"),
+        lambda: quote_norm_hmac(b"", "quote"),
+        lambda: diff_hmac(b"", {"a": 1}),
+    ],
+    ids=["hmac_sha256", "content", "quote", "diff"],
+)
+def test_an_empty_key_is_refused(hash_under_an_empty_key: Callable[[], object]) -> None:
+    with pytest.raises(ValueError, match=r"^the HMAC key is empty$"):
+        _ = hash_under_an_empty_key()
+
+
 CONTENT_KEY = b"test-content-key"
 CONTENT_TEXT = "금요일에는 배포하지 않는다.\n단, 장애 대응 핫픽스는 예외로 한다."
 # openssl dgst -sha256 -hmac test-content-key over 102 bytes: the 12 of "dure.content", a zero byte and the 89 UTF-8
@@ -487,11 +508,6 @@ def test_content_hmac_changes_with_any_character(text: str) -> None:
 
 def test_content_hmac_changes_with_the_key() -> None:
     assert content_hmac(b"another-key", CONTENT_TEXT).hex() != CONTENT_DIGEST
-
-
-def test_content_hmac_refuses_an_empty_key() -> None:
-    with pytest.raises(ValueError, match="the HMAC key is empty"):
-        _ = content_hmac(b"", CONTENT_TEXT)
 
 
 def test_content_hmac_rejects_an_unpaired_surrogate() -> None:
@@ -529,11 +545,6 @@ def test_quote_norm_hmac_changes_with_the_key() -> None:
 def test_quote_norm_hmac_refuses_a_blank_quote() -> None:
     with pytest.raises(BlankQuoteError, match="the quote is empty after normalization"):
         _ = quote_norm_hmac(QUOTE_KEY, " \n ")
-
-
-def test_quote_norm_hmac_refuses_an_empty_key() -> None:
-    with pytest.raises(ValueError, match="the HMAC key is empty"):
-        _ = quote_norm_hmac(b"", QUOTE)
 
 
 def test_only_the_quote_digest_folds_whitespace() -> None:
@@ -614,11 +625,6 @@ def test_diff_hmac_changes_with_the_key() -> None:
 
 def test_diff_hmac_changes_with_the_payload() -> None:
     assert diff_hmac(b"k", {"a": 1}) != diff_hmac(b"k", {"a": 2})
-
-
-def test_diff_hmac_refuses_an_empty_key() -> None:
-    with pytest.raises(ValueError, match="key is empty"):
-        _ = diff_hmac(b"", {"a": 1})
 
 
 def test_diff_hmac_refuses_names_that_become_equal_in_nfc() -> None:

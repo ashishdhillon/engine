@@ -1,8 +1,6 @@
 """What migration 001 must and must not contain. The Git canon path (#22) adds its own author columns and
 values in a migration of its own, so 001 has none of them."""
 
-from __future__ import annotations
-
 from contextlib import AbstractContextManager, nullcontext
 
 import psycopg

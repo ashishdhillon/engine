@@ -1,7 +1,5 @@
 """LLM port: extracts claims from raw text and judges a candidate against current knowledge."""
 
-from __future__ import annotations
-
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass

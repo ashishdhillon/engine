@@ -4,8 +4,6 @@ CREATE OR REPLACE), so there is no applied-versions table: running all of them i
 A file named NNN_*_candidate.sql is a draft for a later release, kept next to the others (for example
 002_rls_v0_2_candidate.sql), and is never applied."""
 
-from __future__ import annotations
-
 from pathlib import Path
 
 from dure_mem.infra.postgres.connection_type import Connection

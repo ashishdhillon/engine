@@ -12,10 +12,11 @@ import socket
 import ssl
 import threading
 import urllib.error
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from email.message import Message
 from typing import cast, override
 
@@ -24,11 +25,13 @@ import pytest
 from dure_mem.config import LlmSettings
 from dure_mem.domain.gates import quote_span
 from dure_mem.domain.models import ScopeRef
+from dure_mem.domain.text_norm import hmac_sha256
 from dure_mem.errors import LlmUnavailableError
-from dure_mem.infra.upstage import pricing, transport
+from dure_mem.infra.upstage import llm_client, pricing, transport
 from dure_mem.infra.upstage.fake import FakeLlm
-from dure_mem.infra.upstage.llm_client import ModelIdWarnings, SolarLlm, hmac_sha256
+from dure_mem.infra.upstage.llm_client import ModelIdWarnings, SolarLlm
 from dure_mem.infra.upstage.pricing import PriceBand
+from dure_mem.infra.upstage.slots import CallSlots
 from dure_mem.infra.upstage.transport import HttpResponse, Transport, urllib_transport
 from dure_mem.ports.ledger import LedgerRow
 from dure_mem.ports.llm import (
@@ -981,20 +984,6 @@ def test_content_that_is_json_but_not_an_object_is_an_invalid_response():
     assert str(e.value) == "invalid_response: content is not a JSON object"
 
 
-# Prompt HMAC
-
-
-def test_hmac_sha256_gives_the_rfc_4231_digest():
-    """RFC 4231, test case 2."""
-    digest = hmac_sha256(b"Jefe")(b"what do ya want for nothing?")
-    assert digest.hex() == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-
-
-def test_hmac_sha256_refuses_an_empty_key():
-    with pytest.raises(ValueError, match="empty"):
-        hmac_sha256(b"")
-
-
 # Fake
 
 
@@ -1133,9 +1122,10 @@ class Gate:
         return ok(judge())
 
 
-def reservation_of_one_call(org: str) -> float:
-    """What one judge call reserves while it is in flight. The reservation depends on the request's length, and
-    start_calls sends the org as the candidate, so pass an org of the same length as the calls it is compared with."""
+def reservation_of_one_call(org: str, *, now: datetime = NOW) -> float:
+    """What one judge call sent at now reserves while it is in flight. The reservation depends on the request's
+    length, and start_calls sends the org as the candidate, so pass an org of the same length as the calls it is
+    compared with."""
     reserved: list[float] = []
     probe: SolarLlm
 
@@ -1143,7 +1133,7 @@ def reservation_of_one_call(org: str) -> float:
         reserved.append(probe.reserved_usd)
         return ok(judge())
 
-    probe = SolarLlm(LlmSettings("k", budget_usd=None), prompt_hmac=PROMPT_HMAC, transport=measuring, clock=lambda: NOW)
+    probe = SolarLlm(LlmSettings("k", budget_usd=None), prompt_hmac=PROMPT_HMAC, transport=measuring, clock=lambda: now)
     _ = probe.compare_claim(ExtractedClaimDraft(org, org, ()), EXISTING, scope=SCOPE)
     (one_call,) = reserved
     return one_call
@@ -1255,6 +1245,62 @@ def test_a_call_waiting_for_a_key_slot_holds_no_reservation():
     assert llm.reserved_usd == pytest.approx(one_call)
     gate.release.set()
     assert [f.exception(timeout=10) for f in futures] == [None, None]
+
+
+def test_a_call_that_waits_for_its_slot_across_a_price_change_is_priced_at_the_later_band(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """The band is read once the call holds its slots, not when it is built: a call queued before PROMO_END and sent
+    after it is reserved, charged and logged at the list price."""
+    asked_for_slots = threading.Semaphore(0)
+
+    class SignallingSlots(CallSlots):
+        """Signals each call that asks for its slots. Anything a call reads before its slots is read by then."""
+
+        @override
+        @contextmanager
+        def hold(self, org_id: str) -> Generator[None]:
+            asked_for_slots.release()
+            with super().hold(org_id):
+                yield
+
+    monkeypatch.setattr(llm_client, "CallSlots", SignallingSlots)
+    before, after = pricing.PROMO_END - timedelta(seconds=1), pricing.PROMO_END
+    now = [before]
+    first_sent = threading.Event()
+    release_first = threading.Event()
+    reserved_at_send: list[float] = []
+    rows: list[LedgerRow] = []
+    llm: SolarLlm
+
+    def transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> HttpResponse:
+        reserved_at_send.append(llm.reserved_usd)
+        if not first_sent.is_set():
+            first_sent.set()
+            assert release_first.wait(5)
+        return ok(judge())
+
+    llm = SolarLlm(
+        LlmSettings("k", budget_usd=None, max_concurrent_per_org=1),
+        prompt_hmac=PROMPT_HMAC,
+        transport=transport,
+        clock=lambda: now[0],
+        ledger=rows.append,
+    )
+    (first,) = start_calls(llm, ["org-a"])
+    assert first_sent.wait(5)
+    assert asked_for_slots.acquire(timeout=5)  # the first call, which got its slots and is being sent
+    (second,) = start_calls(llm, ["org-a"])
+    # The second call has asked for org-a's slot, which the first call holds until release_first.
+    assert asked_for_slots.acquire(timeout=5)
+    now[0] = after  # the price changes while it waits
+    release_first.set()
+    assert [first.exception(timeout=10), second.exception(timeout=10)] == [None, None]
+    assert reserved_at_send[1] == pytest.approx(reservation_of_one_call("org-a", now=after))
+    assert {row.price_table_id: row.estimated_usd for row in rows} == pytest.approx({
+        "solar-mini-4-5/promo-2026-12": (1000 * 0.01 + 200 * 0.04) / 1e6,
+        "solar-mini-4-5/list": (1000 * 0.10 + 200 * 0.40) / 1e6,
+    })
 
 
 def test_budget_counts_calls_still_in_flight():
