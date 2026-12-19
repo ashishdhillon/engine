@@ -142,21 +142,21 @@ def _token_id(db: DbUnderTest, token: str) -> str:
     [("DURE_DB_URL", ""), ("DURE_PORT", "0"), ("DURE_ALLOWED_HOSTS", "Mem.example.com")],
     ids=["no-db-url", "port", "host"],
 )
-def test_serve_stops_on_a_bad_setting_before_serving_and_names_it(
+def test_serve_stops_with_exit_2_on_a_bad_setting_and_names_it(
     env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str], variable: str, value: str
 ) -> None:
     env.setenv("DURE_DB_URL", "postgresql://dure_app@127.0.0.1:1/dure")
     env.setenv(variable, value)
-    assert server.main([]) == server.EXIT_SETUP
+    assert server.main([]) == 2
     assert variable in capsys.readouterr().err
     assert fake_uvicorn.calls == []
 
 
-def test_serve_stops_when_the_database_cannot_be_reached(
+def test_serve_stops_with_exit_3_when_the_database_cannot_be_reached(
     env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
 ) -> None:
     env.setenv("DURE_DB_URL", "postgresql://dure_app:s3cret-pw@127.0.0.1:1/dure?connect_timeout=1")
-    assert server.main([]) == server.EXIT_SETUP
+    assert server.main([]) == 3
     err = capsys.readouterr().err
     assert "cannot connect" in err
     assert "s3cret-pw" not in err
@@ -168,7 +168,7 @@ def test_serve_stops_when_the_database_cannot_be_reached(
     [psycopg.OperationalError("server closed the connection: host secret-detail"), PoolTimeout("no connection")],
     ids=["driver", "pool-timeout"],
 )
-def test_serve_stops_with_exit_2_when_the_role_check_cannot_run(
+def test_serve_stops_with_exit_3_when_the_role_check_cannot_run(
     fresh_db: DbUnderTest,
     env: pytest.MonkeyPatch,
     fake_uvicorn: FakeUvicorn,
@@ -180,7 +180,7 @@ def test_serve_stops_with_exit_2_when_the_role_check_cannot_run(
 
     env.setenv("DURE_DB_URL", fresh_db.app_url)
     env.setattr(role_check, "verify_db_role", fail)
-    assert server.main([]) == server.EXIT_SETUP
+    assert server.main([]) == 3
     err = capsys.readouterr().err
     assert "cannot check the database role on dure_app@" in err
     assert f"({type(failure).__name__})" in err
@@ -189,13 +189,22 @@ def test_serve_stops_with_exit_2_when_the_role_check_cannot_run(
     assert fake_uvicorn.calls == []
 
 
-def test_serve_stops_on_a_role_that_is_not_dure_app(
+def test_serve_stops_with_exit_2_on_a_role_that_is_not_dure_app(
     fresh_db: DbUnderTest, env: pytest.MonkeyPatch, fake_uvicorn: FakeUvicorn, capsys: pytest.CaptureFixture[str]
 ) -> None:
     env.setenv("DURE_DB_URL", fresh_db.migrator_url)
-    assert server.main([]) == server.EXIT_SETUP
+    assert server.main([]) == 2
     assert "unsafe database role" in capsys.readouterr().err
     assert fake_uvicorn.calls == []
+
+
+def test_serve_help_lists_each_exit_status(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit):
+        _ = server.main(["--help"])
+    out = capsys.readouterr().out
+    assert "  0  stopped" in out
+    assert "  2  usage error, a missing or invalid setting, or a role that is not dure_app" in out
+    assert "  3  the database could not be reached, or the role check could not run" in out
 
 
 def test_serve_has_no_option_to_start_more_processes(capsys: pytest.CaptureFixture[str]) -> None:

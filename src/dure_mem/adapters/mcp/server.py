@@ -13,7 +13,7 @@ from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from mcp.server.transport_security import TransportSecuritySettings
 
 from dure_mem.adapters.mcp.auth import BearerAuthMiddleware, TokenVerifier
@@ -61,6 +61,13 @@ def create_app(verifier: TokenVerifier, mcp: DureMCPServer, settings: ServerSett
     # middleware the SDK app carries, so refuse to start if it has some.
     if mcp_app.user_middleware:
         raise RuntimeError("the MCP app has middleware of its own, which copying its routes would drop")
+    # The server is stateless and has nothing to push, so it opens no event stream. 405 is the answer the MCP
+    # transport defines for that; a client that got a stream instead would hold it open until the time limit cut
+    # it, and open it again. This route comes before the MCP route, so it answers GET first.
+    @app.get(MCP_PATH, include_in_schema=False)
+    def no_event_stream() -> Response:
+        return Response(status_code=405, headers={"Allow": "POST"})
+
     app.router.routes.extend(mcp_app.routes)
     app.add_middleware(BearerAuthMiddleware, verifier=verifier, public_paths=PUBLIC_PATHS)
     app.add_middleware(RequestTimeLimitMiddleware, limit_s=settings.request_time_limit_s)  # added last: outermost
@@ -81,6 +88,9 @@ def _transport_security(settings: ServerSettings) -> TransportSecuritySettings |
 
 
 EXIT_SETUP = 2  # also argparse's own status for a usage error
+# The database could not be reached, or the role check could not run. Unlike EXIT_SETUP, starting again later can
+# succeed, as when the engine starts before the database after a reboot, so a service manager may restart on it.
+EXIT_DB_UNAVAILABLE = 3
 
 _DESCRIPTION = f"""Serve the engine over MCP Streamable HTTP, in one process, on 127.0.0.1 and DURE_PORT.
 
@@ -91,8 +101,9 @@ environment:
 
 exit status:
   0  stopped
-  {EXIT_SETUP}  usage error, a missing or invalid setting, a failed connection or role check, or a role that is
-     not dure_app
+  {EXIT_SETUP}  usage error, a missing or invalid setting, or a role that is not dure_app; starting again does not help
+  {EXIT_DB_UNAVAILABLE}  the database could not be reached, or the role check could not run; starting again later may
+     succeed
 """
 
 
@@ -108,16 +119,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = ServerSettings.from_env()
         db = DbSettings.from_env()
         pool_settings = PoolSettings()
-        pool = open_pool(db.app.text, pool_settings)
-    except (ValueError, DbConnectError) as e:
+    except ValueError as e:
         print(f"dure-serve: {e}", file=sys.stderr)
         return EXIT_SETUP
     try:
+        pool = open_pool(db.app.text, pool_settings)
+    except DbConnectError as e:
+        print(f"dure-serve: {e}", file=sys.stderr)
+        return EXIT_DB_UNAVAILABLE
+    try:
         try:
             verify_pool_role(pool, db.app.redacted())
-        except (DbRoleError, DbConnectError) as e:
+        except DbRoleError as e:
             print(f"dure-serve: {e}", file=sys.stderr)
             return EXIT_SETUP
+        except DbConnectError as e:
+            print(f"dure-serve: {e}", file=sys.stderr)
+            return EXIT_DB_UNAVAILABLE
         # One process. The LLM adapter keeps the cost budget and the per-key concurrency slots in process memory,
         # so a second worker would double the budget cap and the per-key call limit, and each process would open
         # its own pool. uvicorn starts worker processes only from an import string, so it gets the app object, and

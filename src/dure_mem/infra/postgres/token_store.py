@@ -33,10 +33,15 @@ class PgTokenStore:
 
     def find_token(self, token_hash: bytes) -> TokenMatch | None:
         try:
-            with self._pool.connection() as conn, conn.cursor(row_factory=dict_row) as cur:
-                _ = cur.execute(_FIND, {"token_hash": token_hash})
-                row = cur.fetchone()
-        except psycopg.Error as e:
+            with self._pool.connection() as conn:
+                try:
+                    with conn.cursor(row_factory=dict_row) as cur:
+                        _ = cur.execute(_FIND, {"token_hash": token_hash})
+                        row = cur.fetchone()
+                except psycopg.Error as e:
+                    # A session the server ended is a lost connection, retryable like in the store's transactions.
+                    raise store_error(e, broken=conn.broken, writing=False) from e
+        except psycopg.Error as e:  # no connection to begin with, such as a pool timeout
             raise store_error(e, broken=False, writing=False) from e
         if row is None:
             return None

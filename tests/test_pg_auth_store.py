@@ -12,6 +12,7 @@ from dure_mem.adapters.mcp.auth import TokenVerifier
 from dure_mem.domain.models import CallerPrincipal
 from dure_mem.domain.principals import PrincipalRecord
 from dure_mem.domain.tokens import IssuedToken
+from dure_mem.errors import StoreUnavailableError
 from dure_mem.infra.postgres.entry_audit import PgEntryAudit
 from dure_mem.infra.postgres.pool import Pool
 from dure_mem.infra.postgres.token_store import PgTokenStore
@@ -126,6 +127,27 @@ def test_a_demoted_principal_token_loses_the_scopes_above_the_new_cap(db: DbUnde
     assert verifier.verify([f"Bearer {token.plaintext}"]).scopes == {"memory:read", "memory:decide"}
     _ = migrator(db, "UPDATE principals SET role = 'member' WHERE org_id = 'acme' AND principal_id = 'bob'")
     assert verifier.verify([f"Bearer {token.plaintext}"]).scopes == {"memory:read"}
+
+
+def test_a_connection_lost_during_the_lookup_is_a_retryable_unavailable_store(
+    db: DbUnderTest, tokens: PgTokenStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server ends the session after the pool handed the connection out, so the pool's own check cannot catch
+    it, as in a database restart or failover."""
+    plaintext = add_token(db, "tok-1")
+    execute = psycopg.Cursor.execute
+
+    def ended_then_execute(self: psycopg.Cursor[object], query: object, *args: object, **kwargs: object) -> object:
+        # Only the lookup itself; the migrator's own statement goes through this method too.
+        if "api_tokens" in str(query):
+            monkeypatch.setattr(psycopg.Cursor, "execute", execute)
+            _ = migrator(db, "SELECT pg_terminate_backend(%s)", self.connection.info.backend_pid)
+        return execute(self, query, *args, **kwargs)  # pyright: ignore[reportCallIssue, reportArgumentType, reportUnknownVariableType]
+
+    monkeypatch.setattr(psycopg.Cursor, "execute", ended_then_execute)
+    with pytest.raises(StoreUnavailableError) as caught:
+        _ = find(tokens, plaintext)
+    assert caught.value.retryable is True
 
 
 def test_the_token_and_its_principal_are_read_in_one_statement(

@@ -93,6 +93,14 @@ def test_a_loopback_host_gets_421_once_deployment_hosts_are_set(deployed: TestCl
     assert post(deployed, INITIALIZE, world.issue(), Host="127.0.0.1:8000").status_code == 421
 
 
+def test_get_on_the_mcp_route_is_405_and_opens_no_event_stream(time_limited: TestClient, world: World) -> None:
+    """Without the refusal, the stream stays open until the time limit cuts it."""
+    headers = {"Accept": "text/event-stream", "Authorization": f"Bearer {world.issue()}"}
+    response = time_limited.get(MCP_PATH, headers=headers)
+    assert (response.status_code, response.headers["allow"]) == (405, "POST")
+    assert "text/event-stream" not in response.headers.get("content-type", "")
+
+
 def test_the_deployment_origin_is_served(deployed: TestClient, world: World) -> None:
     assert post(deployed, INITIALIZE, world.issue(), Origin=f"https://{DEPLOYMENT}").status_code == 200
 

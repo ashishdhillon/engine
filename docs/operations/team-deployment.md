@@ -30,12 +30,13 @@ The engine reads these from the environment. An empty variable counts as unset.
 | `DURE_DB_URL` | required | The `dure_app` role's connection string. `dure-serve` refuses to start with any other role. |
 | `DURE_PORT` | `8000` | The loopback port the proxy forwards to. |
 | `DURE_ALLOWED_HOSTS` | unset: only loopback `Host` headers are accepted | The name the proxy forwards as `Host`, for example `mem.example.com`. Lowercase, no scheme and **no port**, comma-separated if there are several: the template forwards nginx's `$host`, which never carries a port, even when clients connect on a port other than 443. Once set, only these are accepted; any other `Host` gets 421. |
-| `DURE_ALLOWED_ORIGINS` | unset | `https://mem.example.com`. Only `https://` origins are accepted. Unlike the host, an origin **keeps a port other than 443** (`https://mem.example.com:8443`), because a browser sends it that way. A request with another `Origin` header gets 403; a request without one, as MCP clients outside a browser send it, is not checked for it. Needs `DURE_ALLOWED_HOSTS`. |
-
-Neither takes `:*`. The MCP SDK matches an entry ending in `:*` only when the header carries a port, so it would
-refuse the usual portless request; `dure-serve` refuses such a setting at startup.
+| `DURE_ALLOWED_ORIGINS` | unset | `https://mem.example.com`. Only `https://` origins are accepted. Unlike the host, an origin **keeps a port other than 443** (`https://mem.example.com:8443`), because a browser sends it that way. A request with another `Origin` header gets 403; a request without one, as MCP clients outside a browser send it, is not checked for it. Needs `DURE_ALLOWED_HOSTS`. Left unset while `DURE_ALLOWED_HOSTS` is set, no origin is allowed: any request that carries an `Origin` header gets 403. |
 | `DURE_MAX_REQUEST_BODY_BYTES` | `4194304` (4 MiB) | Keep `client_max_body_size` in the proxy the same. Above it: 413. |
 | `DURE_REQUEST_TIME_LIMIT_S` | `120` | Keep `proxy_read_timeout` in the proxy above it. After it: 504 `{"error": "timeout"}`. |
+
+Neither `DURE_ALLOWED_HOSTS` nor `DURE_ALLOWED_ORIGINS` takes `:*`. The MCP SDK matches an entry ending in `:*`
+only when the header carries a port, so it would refuse the usual portless request; `dure-serve` refuses such a
+setting at startup.
 
 Without `DURE_ALLOWED_HOSTS` the engine answers every request that comes through the proxy with 421: on the
 loopback address the MCP SDK accepts only loopback `Host` headers, to protect against DNS rebinding.
@@ -53,15 +54,19 @@ whether the first one took effect.
 ## The engine
 
 `dure-serve` starts the engine: one process, bound to `127.0.0.1` on `DURE_PORT`. Before it serves, it checks
-that `DURE_DB_URL` connects as the restricted `dure_app` role. It stops with exit status 2 when the role is
-another, when the database cannot be reached or the check cannot run, or when a setting is missing or invalid. It reads the bind address from no setting, so a deployment cannot open it to the
-network by mistake.
+that `DURE_DB_URL` connects as the restricted `dure_app` role. It stops before serving with:
+
+- exit status 2 when a setting is missing or invalid, or the role is not `dure_app`;
+- exit status 3 when the database cannot be reached, or the role check cannot run.
+
+It reads the bind address from no setting, so a deployment cannot open it to the network by mistake.
 
 It runs a single process on purpose, with no worker option. The LLM cost budget and the per-key concurrency limit
 are kept in process memory, so a second process would double both, and each process would open its own database
 pool. Restarting it is the host's job, for example with systemd. Exit status 2 means a setting or the database
 role is wrong, which a restart cannot fix: the unit does not restart on it, and an operator has to look at the
-journal.
+journal. Exit status 3 is a database that is not reachable yet, as after a reboot where Postgres starts later than
+the engine, or during a short outage: the unit restarts on it, every 5 seconds.
 
 ```ini
 # /etc/systemd/system/dure-mem.service
@@ -75,7 +80,7 @@ EnvironmentFile=/etc/dure-mem/env
 ExecStart=/opt/dure-mem/.venv/bin/dure-serve
 Restart=on-failure
 RestartSec=5
-# A setup error: restarting would only fail again.
+# Exit 2 is a setting or role error, which a restart cannot fix. Exit 3, a database not reachable yet, restarts.
 RestartPreventExitStatus=2
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -104,8 +109,9 @@ header nobody thought of passes through.
 
 1. Install the file in `/etc/nginx/conf.d/` and **remove the distribution's default site**
    (`/etc/nginx/conf.d/default.conf`, or `/etc/nginx/sites-enabled/default` on Debian and Ubuntu). The template is
-   the default server on ports 80 and 443: plain HTTP gets no answer under any name, and TLS under any name but the
-   engine's, or by IP address, is refused in the handshake. A default site left in place would still answer its own
+   the default server on ports 80 and 443: plain HTTP gets no answer under any name, TLS under any name but the
+   engine's, or by IP address, is refused in the handshake, and a request that names the engine in the handshake
+   but another host in its `Host` header gets no answer. A default site left in place would still answer its own
    name over plain HTTP and log whole request lines.
 2. Replace `mem.example.com` and the certificate paths. Get the certificate the way the host gets others, for example
    with certbot using the DNS or TLS-ALPN challenge: the template does not serve port 80, so the HTTP challenge does
@@ -120,9 +126,16 @@ header nobody thought of passes through.
 **Flood limits.** Every request to `/mcp` takes one of the engine's database connections for its token check,
 forged tokens included, and a tool call refused for its scope or role writes an audit row. A flood from one address
 could fill the pool, after which valid callers get 503 until it drains, and could fill the audit log. The template
-limits each client address to 20 requests a second (bursts of 40) and 20 open connections on `/mcp`, and 2 a second
-on `/healthz`; above that nginx answers 429. A small team's agents stay well below these. Clients behind one NAT
-address share the limits, so raise them if the whole team comes through one address.
+limits each client to 20 requests a second (bursts of 40) and 20 open connections on `/mcp`, and 2 a second on
+`/healthz`; above that nginx answers 429. A client is an IPv4 address, or an IPv6 /64 prefix, since one IPv6 host
+usually holds a whole /64. A small team's agents stay well below these. Clients behind one NAT address share the
+limits, so raise them if the whole team comes through one address.
+
+**MCP protocol versions.** The engine serves the protocol versions reached through the `initialize` handshake,
+up to 2025-11-25. Protocol 2026-07-28 is not served yet: the MCP SDK sends it down a second request path, which
+needs headers the template does not forward and where the time limit does not end the wait for a sync tool. The
+template answers 400 to a request whose `Mcp-Protocol-Version` is any other value. The engine answers `GET /mcp`
+with 405: it is stateless and opens no event stream, and clients treat 405 as "no stream" rather than reopening it.
 
 **Idle connections.** nginx keeps connections to the engine open between requests. Its `keepalive_timeout` in the
 upstream block (4 s) must stay below uvicorn's idle timeout (5 s); otherwise nginx can send a request on a
