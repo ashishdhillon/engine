@@ -1,0 +1,34 @@
+version: 2
+
+updates:
+  # pyproject.toml and uv.lock.
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    # Wait a week after a release, so a broken or malicious release is usually yanked before it reaches a PR.
+    # Security updates ignore the cooldown.
+    cooldown:
+      default-days: 7
+    # One PR for all version updates. Security updates still come one PR per vulnerable dependency.
+    groups:
+      uv:
+        patterns: ["*"]
+    # The PR title check requires `type(scope): description`; this gives `build(deps): ...`.
+    commit-message:
+      prefix: build
+      include: scope
+
+  # Actions used in .github/workflows/.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns: ["*"]
+    commit-message:
+      prefix: ci
+      include: scope
